@@ -10,6 +10,7 @@ Group=golden-gate
 Environment=GOLDEN_GATE_DEVICES=/etc/golden-gate/devices.toml
 Environment=GOLDEN_GATE_SECRETS=/etc/golden-gate/secrets.env
 ExecStart=/opt/golden-gate/venv/bin/python -m golden_gate
+# on-failure also covers boot, if eth0 has no address yet when the service binds
 Restart=on-failure
 RestartSec=5
 

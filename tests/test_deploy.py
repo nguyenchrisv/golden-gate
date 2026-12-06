@@ -13,6 +13,7 @@ def test_example_devices_toml_loads_and_has_no_secrets():
     data = tomllib.loads((DEPLOY / "devices.example.toml").read_text())
     conf = config.from_dict(data, {})
     assert conf.server.port == 8080
+    assert conf.server.host == "10.0.0.24", "eth0 only: never listen on a device network"
     assert str(conf.server.upload_dir) == "/var/lib/golden-gate/uploads"
     assert conf.devices == [], "no device enabled until its adapter ships"
 

@@ -2,7 +2,9 @@
 # No secrets here: they go in /etc/golden-gate/secrets.env, mapped below by name.
 
 [server]
-host = "0.0.0.0"          # LAN; the Pi's only default route is eth0
+# Bind to eth0's reserved LAN address only, so the API is never reachable from a
+# device network while wlan0 is joined to it (0.0.0.0 would listen there too).
+host = "10.0.0.24"
 port = 8080
 upload_dir = "/var/lib/golden-gate/uploads"
 

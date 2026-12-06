@@ -24,6 +24,10 @@ sudo deploy/setup.sh
 
 It finishes by printing the default route, which must be on `eth0`.
 
+The running code is the copy pip installed into the venv. `/opt/golden-gate/app` is only a reference copy of what was deployed, so edit the repo and redeploy, never the files under `/opt`.
+
+The API listens on `10.0.0.24:8080` (eth0) only, so it's never reachable from a device network while `wlan0` is joined. If the reservation changes, update `host` in `devices.toml`.
+
 ## Configure a device
 - `sudoedit /etc/golden-gate/devices.toml`: uncomment the device block and set its SSID.
 - `sudoedit /etc/golden-gate/secrets.env`: set secrets, such as `INSTAX_PIN`, if they aren't the defaults.

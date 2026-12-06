@@ -13,6 +13,7 @@ SRC="$(cd "$(dirname "$0")/.." && pwd)"
 [[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
 
 echo "== packages"
+apt-get update -qq
 apt-get install -y --no-install-recommends python3-venv bluez network-manager >/dev/null
 
 echo "== service user"
