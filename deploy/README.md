@@ -1,0 +1,52 @@
+# Deploying golden-gate to the Pi
+
+Richard deploys from onyx-ops. Agents can't reach the LAN.
+
+## Host (already done, 2026-11)
+- Raspberry Pi 3 Model B, hostname `golden-gate`, Debian 13 (trixie), Python 3.13.
+- `eth0`: DHCP reservation 10.0.0.24, the **only** default route.
+- `wlan0`: onboard, not on any home network. NetworkManager manages it, but nothing autoconnects.
+
+## Install or update
+On the Pi, from a checkout of `main`:
+```sh
+git clone https://github.com/nguyenchrisv/golden-gate ~/golden-gate   # first time
+cd ~/golden-gate && git pull
+sudo deploy/setup.sh
+```
+`setup.sh` is idempotent:
+- installs `python3-venv`, `bluez` and `network-manager`
+- creates the `golden-gate` system user (groups `bluetooth` and `netdev`)
+- installs the app into `/opt/golden-gate/venv`
+- creates `/etc/golden-gate/{devices.toml,secrets.env}` from the examples **only if they don't exist yet**
+- installs the polkit rule that lets the service manage NetworkManager connections
+- installs and restarts `golden-gate.service`
+
+It finishes by printing the default route, which must be on `eth0`.
+
+## Configure a device
+- `sudoedit /etc/golden-gate/devices.toml`: uncomment the device block and set its SSID.
+- `sudoedit /etc/golden-gate/secrets.env`: set secrets, such as `INSTAX_PIN`, if they aren't the defaults.
+- `sudo systemctl restart golden-gate`
+
+## How the wlan0 link works
+There's no separate wlan0 service. For each job the core creates a NetworkManager profile, `golden-gate-<device id>`, bound to `wlan0` with:
+- `ipv4.never-default yes`
+- IPv6 disabled
+- DNS ignored
+- autoconnect off
+
+It joins the AP, runs the job queue, then leaves. So the device network is never a route, never resolves names, and is only up while a job runs. Bluetooth is the stock `bluetooth.service` (BlueZ on `hci0`).
+
+An older manual profile, `instax-sp2`, may exist from bring-up testing. It also has autoconnect off and `never-default`, and the service doesn't use it.
+
+## Check
+```sh
+systemctl status golden-gate
+curl -s http://golden-gate:8080/api/devices
+ip route                 # one default route, via eth0
+nmcli -t con show --active
+```
+
+## Human gates
+The first real print is Christopher's. Every print needs explicit confirmation in the API and UI.

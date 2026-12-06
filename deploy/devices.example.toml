@@ -1,0 +1,19 @@
+# /etc/golden-gate/devices.toml: the devices golden-gate exposes.
+# No secrets here: they go in /etc/golden-gate/secrets.env, mapped below by name.
+
+[server]
+host = "0.0.0.0"          # LAN; the Pi's only default route is eth0
+port = 8080
+upload_dir = "/var/lib/golden-gate/uploads"
+
+# Enable once the instax_sp2 adapter (#1) is installed. The SSID is printed
+# under the printer's battery cover (INSTAX-xxxxxxxx).
+#
+# [[device]]
+# id = "instax"
+# kind = "instax_sp2"
+# name = "Instax SP-2"
+# [device.settings]
+# ssid = "INSTAX-00000000"
+# [device.secrets]
+# pin = "INSTAX_PIN"      # omit to use the printer's default PIN
