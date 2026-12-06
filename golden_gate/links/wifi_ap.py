@@ -27,7 +27,12 @@ Runner = Callable[[Sequence[str]], Awaitable[tuple[int, str]]]
 async def run_command(argv: Sequence[str]) -> tuple[int, str]:
     proc = await asyncio.create_subprocess_exec(
         *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-    out, _ = await proc.communicate()
+    try:
+        out, _ = await proc.communicate()
+    except asyncio.CancelledError:   # timed out or shutting down: don't leave nmcli behind
+        proc.kill()
+        await proc.wait()
+        raise
     return proc.returncode or 0, out.decode(errors="replace")
 
 
@@ -36,9 +41,20 @@ def profile_name(device: DeviceConfig) -> str:
 
 
 class WifiApLink:
-    def __init__(self, runner: Runner = run_command, timeout: float = 45):
-        self.run = runner
-        self.timeout = timeout
+    """Every nmcli call has a wall-clock limit: a hung NetworkManager must not hold
+    the wlan0 lock (and so every Wi-Fi device) forever (Monica, PR #9)."""
+
+    def __init__(self, runner: Runner = run_command, timeout: float = 45, command_timeout: float = 15):
+        self.runner = runner
+        self.timeout = timeout                  # activation (`nmcli --wait`)
+        self.command_timeout = command_timeout  # every other nmcli call
+
+    async def run(self, argv: Sequence[str], limit: float | None = None) -> tuple[int, str]:
+        limit = self.command_timeout if limit is None else limit
+        try:
+            return await asyncio.wait_for(self.runner(argv), limit)
+        except TimeoutError:
+            return 124, f"nmcli {' '.join(argv[1:3])} timed out after {limit:g} s"
 
     async def up(self, device: DeviceConfig) -> None:
         ssid = device.settings.get("ssid")
@@ -62,14 +78,14 @@ class WifiApLink:
     async def _activate(self, device: DeviceConfig, name: str, password: str | None) -> None:
         argv = ["nmcli", "--wait", str(int(self.timeout)), "connection", "up", "id", name]
         if not password:
-            code, out = await self.run(argv)
+            code, out = await self.run(argv, self.timeout + 10)
         else:
             with tempfile.TemporaryDirectory(prefix="gg-") as tmp:
                 path = os.path.join(tmp, "passwd")
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "w") as f:
                     f.write(f"802-11-wireless-security.psk:{password}\n")
-                code, out = await self.run(argv + ["passwd-file", path])
+                code, out = await self.run(argv + ["passwd-file", path], self.timeout + 10)
         if code != 0:
             raise LinkError(f"{device.name}: could not join {device.settings.get('ssid')} ({_tail(out)})")
 

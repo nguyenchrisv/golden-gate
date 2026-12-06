@@ -167,6 +167,9 @@ class JobManager:
             await self._refresh_status(device)
         except (AdapterError, LinkError) as e:
             self._fail(device, job, str(e))
+        except asyncio.CancelledError:   # service stopping: don't leave a phantom running job
+            self._fail(device, job, "cancelled: service stopped")
+            raise
         except Exception as e:   # adapter bug: don't leak internals beyond the type
             log.exception("job %s on %s", job.id, device.id)
             self._fail(device, job, f"internal error ({type(e).__name__})")

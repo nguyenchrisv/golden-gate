@@ -1,3 +1,4 @@
+import asyncio
 import os
 
 import pytest
@@ -70,3 +71,13 @@ async def test_missing_ssid_and_down():
         await WifiApLink(run).up(DeviceConfig(id="x", kind="k", name="X"))
     await WifiApLink(run).down(dev())
     assert run.calls[-1] == ["nmcli", "connection", "down", "id", "golden-gate-instax"]
+
+
+async def test_hung_nmcli_times_out_instead_of_holding_the_radio():
+    async def hang(argv):
+        await asyncio.sleep(3600)
+
+    link = WifiApLink(hang, timeout=0.05, command_timeout=0.05)
+    with pytest.raises(LinkError, match="timed out"):
+        await asyncio.wait_for(link.up(dev()), 2)
+    await asyncio.wait_for(link.down(dev()), 2)   # best effort, returns instead of hanging

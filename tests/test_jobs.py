@@ -110,3 +110,16 @@ async def test_status_job_and_job_list_pruning():
     assert reg.get("p").adapter.runs == [], "status jobs don't run an adapter action"
     assert jm.list()[0].seq > jm.list()[-1].seq
     await jm.close()
+
+
+async def test_shutdown_mid_job_marks_it_failed_not_running():
+    reg, link, jm = manager(cfg("p"))
+    reg.get("p").adapter.slow = 10
+    job = jm.submit("p", "beep", {})
+    for _ in range(100):
+        if job.state == JobState.RUNNING:
+            break
+        await asyncio.sleep(0.005)
+    await jm.close()
+    assert job.state == JobState.FAILED and job.error == "cancelled: service stopped"
+    assert job.finished_at is not None
