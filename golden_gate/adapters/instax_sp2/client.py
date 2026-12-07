@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import socket
 import time
 from typing import Awaitable, Callable
 
@@ -27,19 +26,23 @@ log = logging.getLogger(__name__)
 
 Progress = Callable[[float, str], Awaitable[None]]
 
-# Read-only info commands tolerate a non-zero return code: the version
-# response of real hardware carries code 247 with the factory PIN accepted
-# (see tests/fixtures/instax_sp2_version_response.hex). Every other command
-# -- the whole print path included -- fails fast on a non-zero code.
-_INFO_COMMANDS = frozenset({proto.CMD_PRINTER_VERSION, proto.CMD_MODEL_NAME,
-                            proto.CMD_PRINT_COUNT, proto.CMD_SPECIFICATIONS,
-                            proto.CMD_SET_LOCK_STATE})
+# Read-only info commands tolerate a non-zero return code.
+# The version response of real hardware with the correct PIN returns 0.
+# A return code of 247 (RTN_E_UNMATCH_PASS) means PIN rejected.
+# CMD_TYPE195 is included so the poll loop can handle RTN_E_PRINTING/RTN_E_RCV_FRAME.
+_INFO_COMMANDS = frozenset({
+    proto.CMD_MODEL_NAME,
+    proto.CMD_PRINT_COUNT,
+    proto.CMD_SPECIFICATIONS,
+    proto.CMD_SET_LOCK_STATE,
+    proto.CMD_TYPE195,
+})
 
 
 class SP2Client:
     """Short-lived TCP client for one SP-2 printer.
 
-    Use get_version() / get_info() for status probes (tolerate RC != 0).
+    Use get_version() / get_info() for status probes (RC=0 required).
     Use print_image(payload) for the full print flow (RC=0 required).
     """
 
@@ -62,8 +65,13 @@ class SP2Client:
         return self.session
 
     async def connect(self) -> None:
-        """Test connectivity with a quick version probe."""
-        await self._connect()
+        """Test connectivity with a version probe. Fails if PIN is rejected."""
+        resp = await self._transact(proto.CMD_PRINTER_VERSION)
+        if resp["return_code"] == proto.RTN_E_UNMATCH_PASS:
+            raise AdapterError("printer rejected the PIN (code 247)")
+        if resp["return_code"] != proto.RTN_OK:
+            raise AdapterError(
+                f"printer version probe failed: {proto.return_code_name(resp['return_code'])}")
 
     async def _connect(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         return await asyncio.wait_for(
@@ -104,10 +112,10 @@ class SP2Client:
                 f"{proto.return_code_name(resp['return_code'])}")
         return resp
 
-    # -- info probes (tolerate non-zero return code) ----------------------
+    # -- info probes (require RC=0, except TYPE195 poll) --------------------
 
     async def get_version(self) -> dict:
-        """Version probe. Never fails on a non-zero return code (see module docstring)."""
+        """Version probe. Fails if PIN is rejected (RC=247)."""
         resp = await self._transact(proto.CMD_PRINTER_VERSION)
         fields = proto.parse_version_payload(resp["payload"])
         fields["return_code"] = resp["return_code"]
@@ -128,10 +136,18 @@ class SP2Client:
             **version,
         }
 
-    # -- full print flow --------------------------------------------------
+    # -- full print flow ----------------------------------------------------
 
     async def print_image(self, image_payload: bytes, progress=None) -> dict:
-        """Full print job. Raises AdapterError on any failure. Returns final status."""
+        """Full print job following instax-api reference sequence.
+
+        Phase 1 (pre-print): eight PRE_PRINT commands (1..8) on separate connections.
+        Phase 2 (handshake): LOCK_DEVICE(state=1), RESET on separate connections.
+        Phase 3 (image prep): PREP_IMAGE, 24 SEND_IMAGE segments, TYPE83 on ONE connection.
+        Phase 4 (poll): LOCK_DEVICE(state=0), VERSION, MODEL_NAME, then TYPE195 poll on new connection.
+
+        Raises AdapterError on any failure. Returns final status.
+        """
         if progress is None:
             async def progress(_p: float, _s: str) -> None:
                 pass
@@ -140,12 +156,24 @@ class SP2Client:
         if len(image_payload) != proto.IMAGE_BYTES:
             raise AdapterError(f"image payload must be {proto.IMAGE_BYTES} bytes")
 
-        await progress(0.02, "handshake")
-        await self._transact(proto.CMD_PRE_PRINT, proto.pre_print_payload(8))
+        # --- Phase 1: Pre-print 1..8 (separate connections) ---
+        await progress(0.01, "pre-print")
+        for n in range(1, proto.PRE_PRINT_COUNT + 1):
+            await self._transact(proto.CMD_PRE_PRINT, proto.pre_print_payload(n))
+            if self.phase_delay > 0:
+                await asyncio.sleep(self.phase_delay)
+
+        # --- Phase 2: Lock device (state=1), then RESET (separate connections) ---
+        await progress(0.10, "handshake")
+        await self._transact(proto.CMD_LOCK_DEVICE, proto.lock_device_payload(1))
+        if self.phase_delay > 0:
+            await asyncio.sleep(self.phase_delay)
+        await self._transact(proto.CMD_RESET, proto.reset_payload())
         if self.phase_delay > 0:
             await asyncio.sleep(self.phase_delay)
 
-        await progress(0.05, "preparing")
+        # --- Phase 3: Prep, send image segments, TYPE83 (single connection) ---
+        await progress(0.15, "preparing")
         prep = proto.prep_image_payload(proto.IMAGE_TYPE_INSTAX_ORIGINAL, 0, proto.IMAGE_BYTES)
         prep_resp = await self._transact(proto.CMD_PREP_IMAGE, prep)
         max_len = proto.parse_prep_image_payload(prep_resp["payload"])
@@ -154,7 +182,7 @@ class SP2Client:
         if self.phase_delay > 0:
             await asyncio.sleep(self.phase_delay)
 
-        await progress(0.10, "transferring")
+        await progress(0.20, "transferring")
         segment_bytes = 60000
         segments = (proto.IMAGE_BYTES + segment_bytes - 1) // segment_bytes
         for segment in range(segments):
@@ -162,23 +190,34 @@ class SP2Client:
             end = start + segment_bytes
             await self._transact(proto.CMD_SEND_IMAGE,
                                  proto.send_image_payload(segment, image_payload[start:end]))
-            await progress(0.10 + 0.80 * (segment + 1) / segments, "transferring")
+            await progress(0.20 + 0.65 * (segment + 1) / segments, "transferring")
         if self.phase_delay > 0:
             await asyncio.sleep(self.phase_delay)
 
-        await progress(0.95, "printing")
+        await progress(0.90, "printing")
         await self._transact(proto.CMD_TYPE83, proto.type83_payload())
+        if self.phase_delay > 0:
+            await asyncio.sleep(self.phase_delay)
+
+        # --- Phase 4: Poll completion (new connection sequence) ---
+        await progress(0.92, "post-print handshake")
+        await self._transact(proto.CMD_LOCK_DEVICE, proto.lock_device_payload(0))
+        await self._transact(proto.CMD_PRINTER_VERSION)
+        await self._transact(proto.CMD_MODEL_NAME)
         if self.phase_delay > 0:
             await asyncio.sleep(self.phase_delay)
 
         deadline = time.monotonic() + self.print_timeout
         while True:
             resp = await self._transact(proto.CMD_TYPE195)
-            if resp["return_code"] == proto.RTN_OK:
+            rc = resp["return_code"]
+            if rc == proto.RTN_OK:
                 break
-            if resp["return_code"] != proto.RTN_E_PRINTING:
+            if rc == proto.RTN_E_RCV_FRAME:  # 255 = print complete
+                break
+            if rc != proto.RTN_E_PRINTING:
                 raise AdapterError(
-                    f"printer reported {proto.return_code_name(resp['return_code'])}")
+                    f"printer reported {proto.return_code_name(rc)}")
             if time.monotonic() > deadline:
                 raise AdapterError("printer did not finish in time")
             await asyncio.sleep(self.poll_interval)

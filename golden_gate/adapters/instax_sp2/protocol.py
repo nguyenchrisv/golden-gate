@@ -60,15 +60,14 @@ FRAME_END = b"\x0d\x0a"
 MIN_FRAME = 16
 MAX_FRAME = 100_000  # response frames are tiny; send_image commands are <= 60016
 
-# Return codes (names used in error messages only; the printer's version
-# response carries 247 even with the factory PIN accepted, so info commands
-# must never fail on a non-zero code).
+# Return codes (names used in error messages only).
 RTN_OK = 0
 RTN_E_NOT_IMAGE_DATA = 161
 RTN_E_PRINTING = 163
 RTN_E_FILM_EMPTY = 244
 RTN_E_UNMATCH_PASS = 247
-RTN_E_RCV_FRAME = 255
+RTN_E_RCV_FRAME = 255  # frame error / print complete (context-dependent)
+RTN_E_GENERAL = 254
 
 RETURN_CODE_NAMES = {
     RTN_OK: "ok",
@@ -77,6 +76,7 @@ RETURN_CODE_NAMES = {
     RTN_E_FILM_EMPTY: "film empty",
     RTN_E_UNMATCH_PASS: "pin rejected",
     RTN_E_RCV_FRAME: "frame error",
+    RTN_E_GENERAL: "general failure",
 }
 
 
@@ -211,7 +211,7 @@ def parse_print_count_payload(payload: bytes) -> int:
 
 def parse_model_name_payload(payload: bytes) -> str:
     """ASCII name. Parse defensively: the real printer can send non-ASCII."""
-    return payload.decode("ascii", errors="replace").strip()
+    return payload.decode("ascii", errors="replace").rstrip("\x00").strip()
 
 
 def parse_prep_image_payload(payload: bytes) -> int:
@@ -267,6 +267,16 @@ def type83_payload() -> bytes:
     return b"\x00\x00\x00\x00"
 
 
+def lock_device_payload(state: int) -> bytes:
+    """Lock device state: 1 = lock, 0 = unlock."""
+    return _pack_u16(state) + b"\x00\x00"
+
+
+def reset_payload() -> bytes:
+    """Reset command payload (empty)."""
+    return b""
+
+
 # --- command payload parsers (mock printer side, payload starts at 12) ----
 
 def parse_prep_image_command(payload: bytes) -> tuple[int, int, int]:
@@ -281,3 +291,35 @@ def parse_send_image_command(payload: bytes) -> tuple[int, bytes]:
     if len(payload) < 4:
         raise ProtocolError(f"send image command too short ({len(payload)} bytes)")
     return _u16(payload, 0), payload[4:]
+
+
+def build_response(cmd_type: int, session: int, return_code: int,
+                   battery: int, prints_left: int, payload: bytes) -> bytes:
+    """Build a complete SP-2 response frame."""
+    # Response frame structure (from fixture analysis):
+    # 0: mode, 1: type, 2-3: length (includes frame_end), 4-7: session
+    # 8: return_code (1 byte), 9: unknown1 (1 byte)
+    # 10: ejecting+battery_high, 11: battery_low+prints
+    # 12..: payload
+    # -4: checksum_complement(2), -2: 0x0d 0x0a (frame_end)
+    # Length = 16 + len(payload) (header 12 + payload + checksum 2 + frame_end 2)
+
+    length = 16 + len(payload)
+
+    frame = bytearray()
+    frame.append(MODE_RESPONSE)
+    frame.append(cmd_type)
+    frame.extend(length.to_bytes(2, "big"))
+    frame.extend(session.to_bytes(4, "big"))
+    frame.append(return_code & 0xFF)  # return_code (1 byte)
+    frame.append(0x00)  # unknown1
+    frame.append(0x00)  # ejecting = 0
+    frame.append((battery << 4) | (prints_left & 0xF))
+    frame.extend(payload)
+
+    # Compute checksum: sum of all bytes from offset 0 to end of payload
+    checksum = sum(frame) & 0xFFFF
+    frame.extend((0xFFFF - checksum).to_bytes(2, "big"))  # complement
+    frame.extend(FRAME_END)  # frame end
+
+    return bytes(frame)

@@ -35,14 +35,14 @@ class TestMockPrinterServer:
         try:
             assert 1024 < port < 65535
             reader, writer = await _connect(port)
-            # send a VERSION command with pin=1111
+            # send a VERSION command with pin=1111 (correct PIN)
             frame = proto.command_frame(proto.CMD_PRINTER_VERSION, 1, 1111)
             resp = await _send(reader, writer, frame)
             # must parse and match recorded fixture
             parsed = proto.parse_response(resp)
             assert parsed["type"] == proto.CMD_PRINTER_VERSION
             assert parsed["session"] == 1
-            assert parsed["return_code"] == 247  # factory PIN
+            assert parsed["return_code"] == 0  # correct PIN returns success
             assert parsed["battery"] == 6
             assert parsed["prints_left"] == 8
             writer.close()
@@ -54,26 +54,38 @@ class TestMockPrinterServer:
     async def test_session_increment_per_request(self):
         server, port = await MockPrinterServer.factory()
         try:
-            reader, writer = await _connect(port)
             for i in range(3):
+                reader, writer = await _connect(port)
                 frame = proto.command_frame(proto.CMD_PRINTER_VERSION, i, 1111)
                 resp = await _send(reader, writer, frame)
                 parsed = proto.parse_response(resp)
                 assert parsed["session"] == i
-            writer.close()
-            await writer.wait_closed()
+                writer.close()
+                await writer.wait_closed()
         finally:
             await server.close()
 
     @pytest.mark.asyncio
-    async def test_wrong_pin_rejected(self):
+    async def test_wrong_pin_rejected_on_print_path(self):
+        """Version probe accepts any PIN; print-path commands reject wrong PIN."""
         server, port = await MockPrinterServer.factory()
         try:
+            # version probe with wrong PIN - succeeds (no PIN check on info commands)
             reader, writer = await _connect(port)
             frame = proto.command_frame(proto.CMD_PRINTER_VERSION, 1, 9999)
             resp = await _send(reader, writer, frame)
             parsed = proto.parse_response(resp)
-            assert parsed["return_code"] != 0
+            assert parsed["return_code"] == 0  # version probe succeeds
+            writer.close()
+            await writer.wait_closed()
+
+            # print-path command with wrong PIN - rejected
+            reader, writer = await _connect(port)
+            frame = proto.command_frame(proto.CMD_PREP_IMAGE, 2, 9999,
+                                        proto.prep_image_payload(proto.IMAGE_TYPE_INSTAX_ORIGINAL, 0, 100))
+            resp = await _send(reader, writer, frame)
+            parsed = proto.parse_response(resp)
+            assert parsed["return_code"] == proto.RTN_E_UNMATCH_PASS  # 247
             writer.close()
             await writer.wait_closed()
         finally:
@@ -81,32 +93,69 @@ class TestMockPrinterServer:
 
     @pytest.mark.asyncio
     async def test_battery_and_prints_decrement(self):
+        """Full print cycle via print sequence decrements prints_left."""
         server, port = await MockPrinterServer.factory()
         try:
             reader, writer = await _connect(port)
             frame = proto.command_frame(proto.CMD_PRINTER_VERSION, 1, 1111)
             resp = await _send(reader, writer, frame)
             p1 = proto.parse_response(resp)
+            writer.close()
+            await writer.wait_closed()
 
-            # simulate a print cycle that decrements (TYPE83 is the print command)
-            frame = proto.command_frame(proto.CMD_PREP_IMAGE, 2, 1111,
-                                        proto.prep_image_payload(proto.IMAGE_TYPE_INSTAX_ORIGINAL, 0, 100))
+            # simulate a full print cycle (must follow sequence: pre-print 1..8, lock, reset, prep, send segments, type83)
+            # pre-print 1..8
+            for i in range(1, 9):
+                reader, writer = await _connect(port)
+                frame = proto.command_frame(proto.CMD_PRE_PRINT, i + 1, 1111,
+                                            proto.pre_print_payload(i))
+                resp = await _send(reader, writer, frame)
+                writer.close()
+                await writer.wait_closed()
+            # lock
+            reader, writer = await _connect(port)
+            frame = proto.command_frame(proto.CMD_LOCK_DEVICE, 10, 1111,
+                                        proto.lock_device_payload(1))
             resp = await _send(reader, writer, frame)
-            frame = proto.command_frame(proto.CMD_SEND_IMAGE, 3, 1111,
-                                        proto.send_image_payload(1, b"\x00" * 100))
+            writer.close()
+            await writer.wait_closed()
+            # reset
+            reader, writer = await _connect(port)
+            frame = proto.command_frame(proto.CMD_RESET, 11, 1111,
+                                        proto.reset_payload())
             resp = await _send(reader, writer, frame)
-            frame = proto.command_frame(proto.CMD_PRE_PRINT, 4, 1111,
-                                        proto.pre_print_payload(1))
+            writer.close()
+            await writer.wait_closed()
+            # prep image
+            reader, writer = await _connect(port)
+            frame = proto.command_frame(proto.CMD_PREP_IMAGE, 12, 1111,
+                                        proto.prep_image_payload(proto.IMAGE_TYPE_INSTAX_ORIGINAL, 0, proto.IMAGE_BYTES))
             resp = await _send(reader, writer, frame)
-            frame = proto.command_frame(proto.CMD_TYPE83, 5, 1111,
+            parsed = proto.parse_response(resp)
+            max_len = proto.parse_prep_image_payload(parsed["payload"])
+            writer.close()
+            await writer.wait_closed()
+            # send all segments
+            num_segments = (proto.IMAGE_BYTES + max_len - 1) // max_len
+            for seg in range(num_segments):
+                reader, writer = await _connect(port)
+                data = b"\x00" * min(max_len, proto.IMAGE_BYTES - seg * max_len)
+                frame = proto.command_frame(proto.CMD_SEND_IMAGE, 13 + seg, 1111,
+                                            proto.send_image_payload(seg, data))
+                resp = await _send(reader, writer, frame)
+                writer.close()
+                await writer.wait_closed()
+            # type83 (print)
+            reader, writer = await _connect(port)
+            frame = proto.command_frame(proto.CMD_TYPE83, 13 + num_segments, 1111,
                                         proto.type83_payload())
             resp = await _send(reader, writer, frame)
             p2 = proto.parse_response(resp)
+            writer.close()
+            await writer.wait_closed()
 
             # prints_left should have decremented after TYPE83
             assert p2["prints_left"] == p1["prints_left"] - 1
-            writer.close()
-            await writer.wait_closed()
         finally:
             await server.close()
 
@@ -138,34 +187,85 @@ class TestMockPrinterServer:
 
 async def _run_send_image_flow(port: int):
     """Complete send-image + pre-print + print sequence."""
-    reader, writer = await _connect(port)
+    session = 0
     try:
         # 1. VERSION
-        frame = proto.command_frame(proto.CMD_PRINTER_VERSION, 1, 1111)
+        session += 1
+        reader, writer = await _connect(port)
+        frame = proto.command_frame(proto.CMD_PRINTER_VERSION, session, 1111)
         await _send(reader, writer, frame)
-        # 2. MODEL_NAME
-        frame = proto.command_frame(proto.CMD_MODEL_NAME, 2, 1111)
-        await _send(reader, writer, frame)
-        # 3. PREP_IMAGE
-        frame = proto.command_frame(proto.CMD_PREP_IMAGE, 3, 1111,
-                                    proto.prep_image_payload(proto.IMAGE_TYPE_INSTAX_ORIGINAL, 0, 100))
-        await _send(reader, writer, frame)
-        # 4. SEND_IMAGE (dummy payload)
-        frame = proto.command_frame(proto.CMD_SEND_IMAGE, 4, 1111,
-                                    proto.send_image_payload(1, b"\x00" * 100))
-        await _send(reader, writer, frame)
-        # 5. PRE_PRINT
-        frame = proto.command_frame(proto.CMD_PRE_PRINT, 5, 1111,
-                                    proto.pre_print_payload(1))
-        await _send(reader, writer, frame)
-        # 6. PRINT (TYPE83)
-        frame = proto.command_frame(proto.CMD_TYPE83, 6, 1111,
-                                    proto.type83_payload())
-        await _send(reader, writer, frame)
-        return True
-    finally:
         writer.close()
         await writer.wait_closed()
+        # 2. MODEL_NAME
+        session += 1
+        reader, writer = await _connect(port)
+        frame = proto.command_frame(proto.CMD_MODEL_NAME, session, 1111)
+        await _send(reader, writer, frame)
+        writer.close()
+        await writer.wait_closed()
+        # 3. PRE_PRINT 1..8
+        for i in range(1, 9):
+            session += 1
+            reader, writer = await _connect(port)
+            frame = proto.command_frame(proto.CMD_PRE_PRINT, session, 1111,
+                                        proto.pre_print_payload(i))
+            await _send(reader, writer, frame)
+            writer.close()
+            await writer.wait_closed()
+        # 4. LOCK
+        session += 1
+        reader, writer = await _connect(port)
+        frame = proto.command_frame(proto.CMD_LOCK_DEVICE, session, 1111,
+                                    proto.lock_device_payload(1))
+        await _send(reader, writer, frame)
+        writer.close()
+        await writer.wait_closed()
+        # 5. RESET
+        session += 1
+        reader, writer = await _connect(port)
+        frame = proto.command_frame(proto.CMD_RESET, session, 1111,
+                                    proto.reset_payload())
+        await _send(reader, writer, frame)
+        writer.close()
+        await writer.wait_closed()
+        # 6. PREP_IMAGE
+        session += 1
+        reader, writer = await _connect(port)
+        frame = proto.command_frame(proto.CMD_PREP_IMAGE, session, 1111,
+                                    proto.prep_image_payload(proto.IMAGE_TYPE_INSTAX_ORIGINAL, 0, proto.IMAGE_BYTES))
+        resp = await _send(reader, writer, frame)
+        writer.close()
+        await writer.wait_closed()
+        parsed = proto.parse_response(resp)
+        max_len = proto.parse_prep_image_payload(parsed["payload"])
+        # 7. SEND_IMAGE (all segments)
+        num_segments = (proto.IMAGE_BYTES + max_len - 1) // max_len
+        for seg in range(num_segments):
+            session += 1
+            reader, writer = await _connect(port)
+            data = b"\x00" * min(max_len, proto.IMAGE_BYTES - seg * max_len)
+            frame = proto.command_frame(proto.CMD_SEND_IMAGE, session, 1111,
+                                        proto.send_image_payload(seg, data))
+            await _send(reader, writer, frame)
+            writer.close()
+            await writer.wait_closed()
+        # 8. TYPE83
+        session += 1
+        reader, writer = await _connect(port)
+        frame = proto.command_frame(proto.CMD_TYPE83, session, 1111,
+                                    proto.type83_payload())
+        await _send(reader, writer, frame)
+        writer.close()
+        await writer.wait_closed()
+        return True
+    except Exception:
+        # Ensure any open connection is closed
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except (UnboundLocalError, OSError):
+            pass
+        raise
 
 
 class TestMockFullFlow:
@@ -174,5 +274,63 @@ class TestMockFullFlow:
         server, port = await MockPrinterServer.factory()
         try:
             await _run_send_image_flow(port)
+        finally:
+            await server.close()
+
+    @pytest.mark.asyncio
+    async def test_rejects_out_of_order_commands(self):
+        """Mock enforces instax-api reference command sequence."""
+        server, port = await MockPrinterServer.factory()
+        try:
+            reader, writer = await _connect(port)
+            # Try PREP_IMAGE without pre-print/lock/reset sequence - should fail
+            frame = proto.command_frame(proto.CMD_PREP_IMAGE, 1, 1111,
+                                        proto.prep_image_payload(proto.IMAGE_TYPE_INSTAX_ORIGINAL, 0, 100))
+            resp = await _send(reader, writer, frame)
+            parsed = proto.parse_response(resp)
+            # Mock should reject with error code
+            assert parsed["return_code"] != proto.RTN_OK
+            writer.close()
+            await writer.wait_closed()
+
+            # Try SEND_IMAGE without PREP_IMAGE - should fail
+            reader, writer = await _connect(port)
+            frame = proto.command_frame(proto.CMD_SEND_IMAGE, 2, 1111,
+                                        proto.send_image_payload(1, b"\x00" * 100))
+            resp = await _send(reader, writer, frame)
+            parsed = proto.parse_response(resp)
+            assert parsed["return_code"] != proto.RTN_OK
+            writer.close()
+            await writer.wait_closed()
+
+            # Try TYPE83 without SEND_IMAGE segments - should fail
+            reader, writer = await _connect(port)
+            frame = proto.command_frame(proto.CMD_TYPE83, 3, 1111,
+                                        proto.type83_payload())
+            resp = await _send(reader, writer, frame)
+            parsed = proto.parse_response(resp)
+            assert parsed["return_code"] != proto.RTN_OK
+            writer.close()
+            await writer.wait_closed()
+
+            # Try LOCK_DEVICE(state=1) without pre-print - should fail
+            reader, writer = await _connect(port)
+            frame = proto.command_frame(proto.CMD_LOCK_DEVICE, 4, 1111,
+                                        proto.lock_device_payload(1))
+            resp = await _send(reader, writer, frame)
+            parsed = proto.parse_response(resp)
+            assert parsed["return_code"] != proto.RTN_OK
+            writer.close()
+            await writer.wait_closed()
+
+            # Try RESET without LOCK - should fail
+            reader, writer = await _connect(port)
+            frame = proto.command_frame(proto.CMD_RESET, 5, 1111,
+                                        proto.reset_payload())
+            resp = await _send(reader, writer, frame)
+            parsed = proto.parse_response(resp)
+            assert parsed["return_code"] != proto.RTN_OK
+            writer.close()
+            await writer.wait_closed()
         finally:
             await server.close()

@@ -95,10 +95,13 @@ class SP2Adapter(Adapter):
     # -- contract -----------------------------------------------------------
 
     async def connect(self) -> None:
-        """Verify the printer answers (info probe). The core retries with backoff."""
+        """Verify the printer answers (info probe). The core retries with backoff.
+
+        Fails with AdapterError if the PIN is rejected (RC=247).
+        """
         await self.disconnect()
         client = self._make_client()
-        await client.get_version()  # AdapterError when the printer is asleep/unreachable
+        await client.connect()  # Fails on PIN mismatch (RTN_E_UNMATCH_PASS)
         self._client = client
 
     async def disconnect(self) -> None:
@@ -116,12 +119,17 @@ class SP2Adapter(Adapter):
             version = await self._make_client(short_lived=True).get_version()
         except AdapterError as exc:
             return {"online": False, "reason": str(exc)}
+        rc = version["return_code"]
+        pin_ok = rc == 0
+        pin_reason = "pin rejected" if rc == 247 else None
         return {
             "online": True,
             "battery": version["battery"],
             "prints_remaining": version["prints_left"],
             "firmware": version["firmware"],
             "return_code": version["return_code"],
+            "pin_ok": pin_ok,
+            "pin_reason": pin_reason,
         }
 
     async def run(self, action: str, inputs: dict[str, Any], progress: Progress) -> dict[str, Any]:
