@@ -183,8 +183,12 @@ class TestSP2Client:
 
             # completed: exactly one sheet consumed
             assert server.state.prints_left == v1["prints_left"] - 1
-            # the job really polled RTN_ST_UPDATE (127) at least once...
-            assert server.state.printing_polls >= 1
+            # the job really polled RTN_ST_UPDATE (127) repeatedly. >= 2 (not
+            # >= 1) so a mock that silently reverts to the count fallback
+            # (exactly one busy poll) fails here — Winston's QA mutant check
+            # on #14 showed >= 1 passes under that revert. At print_delay
+            # 0.3 s / poll_interval 0.05 s a real run sees ~10 busy polls.
+            assert server.state.printing_polls >= 2
             # ...and then got a completion poll (0) instead of failing
             assert server.state.poll_count > server.state.printing_polls
         finally:
