@@ -242,7 +242,7 @@ async def _run_send_image_flow(port: int):
         for _ in range(2):  # 163 (printing) then 255 (complete)
             resp = await _send(reader, writer, _frame(proto.CMD_TYPE195))
             rc = proto.parse_response(resp)["return_code"]
-            assert rc in (proto.RTN_E_PRINTING, proto.RTN_E_RCV_FRAME)
+            assert rc in (proto.RTN_ST_UPDATE, proto.RTN_OK)
         await _close(reader, writer)
         return True
     except Exception:

@@ -33,7 +33,7 @@ Progress = Callable[[float, str], Awaitable[None]]
 # Read-only info commands tolerate a non-zero return code.
 # The version response of real hardware with the correct PIN returns 0.
 # A return code of 247 (RTN_E_UNMATCH_PASS) means PIN rejected.
-# CMD_TYPE195 is included so the poll loop can handle RTN_E_PRINTING/RTN_E_RCV_FRAME.
+# CMD_TYPE195 is included so the poll loop sees the in-progress codes (proto.PRINT_IN_PROGRESS).
 _INFO_COMMANDS = frozenset({
     proto.CMD_MODEL_NAME,
     proto.CMD_PRINT_COUNT,
@@ -114,12 +114,9 @@ class SP2Client:
 
     async def connect(self) -> None:
         """Test connectivity with a version probe. Fails if PIN is rejected."""
-        resp = await self._transact(proto.CMD_PRINTER_VERSION)
-        if resp["return_code"] == proto.RTN_E_UNMATCH_PASS:
-            raise AdapterError("printer rejected the PIN (code 247)")
-        if resp["return_code"] != proto.RTN_OK:
-            raise AdapterError(
-                f"printer version probe failed: {proto.return_code_name(resp['return_code'])}")
+        # Any non-zero code raises in _exchange (VERSION is not lenient);
+        # a rejected PIN reads "printer rejected 0xc0: pin rejected".
+        await self._transact(proto.CMD_PRINTER_VERSION)
 
     async def _connect(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         return await asyncio.wait_for(
@@ -290,9 +287,9 @@ class SP2Client:
             while True:
                 resp = await s.command(proto.CMD_TYPE195)
                 rc = resp["return_code"]
-                if rc == proto.RTN_OK or rc == proto.RTN_E_RCV_FRAME:  # 255 = complete
+                if rc == proto.RTN_OK:  # print finished (instax-api capture: last poll = 0)
                     break
-                if rc != proto.RTN_E_PRINTING:
+                if rc not in proto.PRINT_IN_PROGRESS:  # first real poll answers 127
                     raise AdapterError(
                         f"printer reported {proto.return_code_name(rc)}")
                 if time.monotonic() > deadline:
