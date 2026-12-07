@@ -1,8 +1,9 @@
 """Protocol framing tests, anchored on the recorded real SP-2 version response.
 
 The fixture is the 20-byte answer of the printer at 192.168.0.251:8080
-during issue #1 bring-up (factory PIN accepted, info-only probing). The
-mock's response builder must reproduce it byte-for-byte.
+during issue #1 bring-up (info-only probing). It is an error answer:
+code 247 (RTN_E_UNMATCH_PASS, PIN rejected) in the short error header.
+Success frames are covered by tests/test_instax_sp2_captures.py.
 """
 from pathlib import Path
 
@@ -25,22 +26,31 @@ def test_recorded_fixture_parses():
     resp = proto.parse_response(frame)
     assert resp["type"] == proto.CMD_PRINTER_VERSION
     assert resp["session"] == 0x0516BAB3
-    # the real printer answers 247 with the factory PIN accepted:
-    # info commands must not treat a non-zero return code as fatal
-    assert resp["return_code"] == 247
+    # 247 = RTN_E_UNMATCH_PASS: the printer rejected the PIN that was sent
+    assert resp["return_code"] == proto.RTN_E_UNMATCH_PASS
+    assert proto.return_code_name(resp["return_code"]) == "pin rejected"
     assert resp["battery"] == 6
     assert resp["prints_left"] == 8
-    fields = proto.parse_version_payload(resp["payload"])
-    assert fields["firmware"] == "0D.0A"
-    assert fields["unknown1"] == 64538
+    assert resp["payload"] == b""  # an error answer carries no version fields
 
 
-def test_response_builder_reproduces_recorded_bytes():
-    frame = proto.response_frame(
-        proto.CMD_PRINTER_VERSION, 0x0516BAB3,
-        proto._pack_u16(64538) + proto._pack_u16(0x0D0A),
-        return_code=247, battery=6, prints_left=8)
-    assert frame == load_fixture()
+def test_recorded_fixture_bytes_12_to_15_are_an_inner_checksum_not_firmware():
+    """Bytes 12-15 (FC1A 0D0A) close a 12-byte frame: checksum of bytes 0-11
+    plus the end marker. They were once misread as firmware "0D.0A"."""
+    frame = load_fixture()
+    assert proto.checksum_complement(frame[:12]).to_bytes(2, "big") == frame[12:14]
+    assert frame[14:16] == proto.FRAME_END
+
+
+def test_response_builder_uses_16_byte_header():
+    frame = proto.response_frame(proto.CMD_PRINTER_VERSION, 7,
+                                 proto._pack_u16(257) + proto._pack_u16(0x0113),
+                                 battery=2, prints_left=7)
+    assert len(frame) == proto.MIN_RESPONSE + 4
+    assert frame[8:12] == b"\x00\x00\x00\x00"
+    assert frame[15] == 0x27
+    resp = proto.parse_response(frame)
+    assert proto.parse_version_payload(resp["payload"])["firmware"] == "01.13"
 
 
 def test_command_frame_roundtrip_through_parse():
@@ -133,5 +143,5 @@ def test_response_frame_nibbles():
     assert resp["battery"] == 6
     assert resp["prints_left"] == 8
     assert resp["return_code"] == 0
-    with pytest.raises(proto.ProtocolError, match="nibble"):
-        proto.response_frame(proto.CMD_TYPE83, 5, b"", battery=17)
+    with pytest.raises(proto.ProtocolError, match="battery"):
+        proto.response_frame(proto.CMD_TYPE83, 5, b"", battery=8)

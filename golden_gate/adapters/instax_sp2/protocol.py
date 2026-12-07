@@ -5,22 +5,39 @@ implementation (Copyright (c) 2017 James Sutton,
 https://github.com/jpwsutton/instax_api). Reimplemented with only the
 standard library -- the library is a protocol reference, not a dependency.
 
-Frame layout (offsets in bytes)::
+Frame layout (offsets in bytes). Commands have a 12-byte header, responses
+a 16-byte one::
 
     0        mode     36 = command, 42 = response
     1        type     one of the CMD_* constants
     2-3      length   total frame length, big-endian u16
     4-7      session  timestamp (u32, echoed by the printer)
-    8-11     command: pin (u16) + 2 pad bytes
-             response: return code (u8), unknown (u8), ejecting (u8, high 6
-             bits), battery (high nibble) and prints left (low nibble)
-    12..     payload  command payload / response payload
+    command:
+    8-9      pin (u16), 10-11 zero
+    12..     payload
+    response:
+    8-11     zero (see "short error header" below)
+    12       return code (u8)
+    13       unknown (u8)
+    14       ejecting (u8, value >> 2)
+    15       battery (bits 4-6) and prints left (low nibble)
+    16..     payload
     L-4..L-3 checksum complement (u16, big-endian)
     L-2..L-1 frame end marker 0x0d 0x0a
 
 The checksum covers bytes 0..L-5; the stored complement must complete the
-sum to 0xffff. Field offsets are validated against a real SP-2 version
-response recorded on 2026-11-22 (tests/fixtures/instax_sp2_version_response.hex).
+sum to 0xffff.
+
+Evidence for the response layout: the real SP-2 response captures in
+instax-api's ``tests/test_premade.py`` (version, specifications, print
+count, send, type 83, lock state and both type 195 polls). They are
+replayed in tests/test_instax_sp2_captures.py.
+
+Short error header: the one frame recorded from our own printer
+(2026-11-22, tests/fixtures/instax_sp2_version_response.hex) carries a
+non-zero code at byte 8 (247, PIN rejected) with battery/prints at byte 11
+and no payload. parse_response() reads that shape whenever byte 8 is non-zero;
+in every captured success frame bytes 8-11 are zero.
 
 Never log raw frames or error payloads: command frames carry the PIN at
 offset 8. Callers log types and lengths only.
@@ -57,26 +74,51 @@ IMAGE_BYTES = IMAGE_WIDTH * IMAGE_HEIGHT * 3
 IMAGE_TYPE_INSTAX_ORIGINAL = 16
 
 FRAME_END = b"\x0d\x0a"
-MIN_FRAME = 16
+COMMAND_HEADER = 12
+RESPONSE_HEADER = 16
+MIN_FRAME = COMMAND_HEADER + 4    # smallest valid frame (command, no payload)
+MIN_RESPONSE = RESPONSE_HEADER + 4
 MAX_FRAME = 100_000  # response frames are tiny; send_image commands are <= 60016
 
-# Return codes (names used in error messages only).
+# Return codes, as numbered by instax-api's Packet.RTN_* (names are used in
+# error messages only). instax-api calls 0 both RTN_E_RCV_FRAME and "ok".
 RTN_OK = 0
+RTN_ST_UPDATE = 127          # "RET_HOLD": type 195 answer while the print runs
+RTN_E_OTHER_USED = 160
 RTN_E_NOT_IMAGE_DATA = 161
+RTN_E_BATTERY_EMPTY = 162
 RTN_E_PRINTING = 163
+RTN_E_EJECTING = 164
+RTN_E_TESTING = 165
+RTN_E_CHARGE = 180
+RTN_E_CONNECT = 224
 RTN_E_FILM_EMPTY = 244
+RTN_E_CAM_POINT = 245
+RTN_E_MOTOR = 246
 RTN_E_UNMATCH_PASS = 247
-RTN_E_RCV_FRAME = 255  # frame error / print complete (context-dependent)
-RTN_E_GENERAL = 254
+RTN_E_PI_SENSOR = 248
+
+# Type 195 answers that mean "still printing, poll again". 127 is what the
+# real printer sent on the first poll (instax-api capture); 163/164 are the
+# documented printing/ejecting states.
+PRINT_IN_PROGRESS = frozenset({RTN_ST_UPDATE, RTN_E_PRINTING, RTN_E_EJECTING})
 
 RETURN_CODE_NAMES = {
     RTN_OK: "ok",
+    RTN_ST_UPDATE: "busy",
+    RTN_E_OTHER_USED: "in use by another device",
     RTN_E_NOT_IMAGE_DATA: "not image data",
+    RTN_E_BATTERY_EMPTY: "battery empty",
     RTN_E_PRINTING: "printing",
+    RTN_E_EJECTING: "ejecting",
+    RTN_E_TESTING: "testing",
+    RTN_E_CHARGE: "charging",
+    RTN_E_CONNECT: "connection error",
     RTN_E_FILM_EMPTY: "film empty",
+    RTN_E_CAM_POINT: "cam point error",
+    RTN_E_MOTOR: "motor error",
     RTN_E_UNMATCH_PASS: "pin rejected",
-    RTN_E_RCV_FRAME: "frame error",
-    RTN_E_GENERAL: "general failure",
+    RTN_E_PI_SENSOR: "film cover open",
 }
 
 
@@ -139,29 +181,41 @@ def response_frame(cmd_type: int, session: int, payload: bytes = b"", *,
                    return_code: int = RTN_OK, ejecting: int = 0,
                    battery: int = 0, prints_left: int = 0, unknown1: int = 0) -> bytes:
     """Build a response frame (mock printer side)."""
-    if not 0 <= int(battery) <= 0xF or not 0 <= int(prints_left) <= 0xF:
-        raise ProtocolError("battery and prints_left must fit in a nibble")
-    body = bytes([MODE_RESPONSE, cmd_type]) + _pack_u16(MIN_FRAME + len(payload))
-    body += _pack_u32(session)
+    if not 0 <= int(battery) <= 0x7 or not 0 <= int(prints_left) <= 0xF:
+        raise ProtocolError("battery must fit in 3 bits and prints_left in a nibble")
+    body = bytes([MODE_RESPONSE, cmd_type]) + _pack_u16(MIN_RESPONSE + len(payload))
+    body += _pack_u32(session) + b"\x00\x00\x00\x00"
     body += bytes([return_code & 0xFF, unknown1 & 0xFF, (ejecting & 0x3F) << 2,
-                   ((battery & 0xF) << 4) | (prints_left & 0xF)])
+                   ((battery & 0x7) << 4) | (prints_left & 0xF)])
     body += payload
     return body + checksum_complement(body).to_bytes(2, "big") + FRAME_END
 
 
 def parse_response(frame: bytes) -> dict:
-    """Parse any response frame into its header fields and payload slice."""
-    validate_frame(frame)
-    length = _u16(frame, 2)
+    """Parse any response frame into its header fields and payload slice.
+
+    Success frames use the 16-byte response header (return code at 12).
+    A non-zero byte 8 marks the short error header seen on our printer
+    (code at 8, battery/prints at 11, no payload); see the module docstring.
+    """
+    length = validate_frame(frame)
+    if frame[0] != MODE_RESPONSE:
+        raise ProtocolError(f"expected a response frame, got mode {frame[0]}")
+    if frame[8] != 0:
+        status, payload = frame[8:12], b""
+    else:
+        if length < MIN_RESPONSE:
+            raise ProtocolError(f"response frame too short ({length} bytes)")
+        status, payload = frame[12:16], frame[RESPONSE_HEADER:length - 4]
     return {
         "type": frame[1],
         "session": _u32(frame, 4),
-        "return_code": frame[8],
-        "unknown1": frame[9],
-        "ejecting": frame[10] >> 2,
-        "battery": frame[11] >> 4,
-        "prints_left": frame[11] & 0xF,
-        "payload": frame[12:length - 4],
+        "return_code": status[0],
+        "unknown1": status[1],
+        "ejecting": status[2] >> 2,
+        "battery": (status[3] >> 4) & 0x7,
+        "prints_left": status[3] & 0xF,
+        "payload": payload,
     }
 
 
@@ -190,17 +244,28 @@ def parse_version_payload(payload: bytes) -> dict:
 
 
 def parse_specifications_payload(payload: bytes) -> dict:
-    if len(payload) < 14:
+    """Layout of instax-api SpecificationsCommand (frame offsets 16..35)."""
+    if len(payload) < 20:
         raise ProtocolError(f"specifications payload too short ({len(payload)} bytes)")
     return {
-        "max_height": _u16(payload, 0),
-        "max_width": _u16(payload, 2),
+        "max_width": _u16(payload, 0),
+        "max_height": _u16(payload, 2),
         "max_colours": _u16(payload, 4),
         "unknown1": _u16(payload, 6),
-        "max_message_size": _u16(payload, 8),
-        "unknown2": _u16(payload, 10),
-        "unknown3": _u16(payload, 12),
+        "max_message_size": _u16(payload, 12),
+        "unknown2": payload[14],
+        "unknown3": _u32(payload, 16),
     }
+
+
+def specifications_payload(*, max_width: int = 600, max_height: int = 800,
+                           max_colours: int = 256, unknown1: int = 10,
+                           max_message_size: int = 60000, unknown2: int = 16,
+                           unknown3: int = 0) -> bytes:
+    """Specifications response payload (mock printer side), 28 bytes."""
+    return (_pack_u16(max_width) + _pack_u16(max_height) + _pack_u16(max_colours)
+            + _pack_u16(unknown1) + bytes(4) + _pack_u16(max_message_size)
+            + bytes([unknown2 & 0xFF, 0]) + _pack_u32(unknown3) + bytes(8))
 
 
 def parse_print_count_payload(payload: bytes) -> int:
@@ -299,31 +364,6 @@ def parse_send_image_command(payload: bytes) -> tuple[int, bytes]:
 
 def build_response(cmd_type: int, session: int, return_code: int,
                    battery: int, prints_left: int, payload: bytes) -> bytes:
-    """Build a complete SP-2 response frame."""
-    # Response frame structure (from fixture analysis):
-    # 0: mode, 1: type, 2-3: length (includes frame_end), 4-7: session
-    # 8: return_code (1 byte), 9: unknown1 (1 byte)
-    # 10: ejecting+battery_high, 11: battery_low+prints
-    # 12..: payload
-    # -4: checksum_complement(2), -2: 0x0d 0x0a (frame_end)
-    # Length = 16 + len(payload) (header 12 + payload + checksum 2 + frame_end 2)
-
-    length = 16 + len(payload)
-
-    frame = bytearray()
-    frame.append(MODE_RESPONSE)
-    frame.append(cmd_type)
-    frame.extend(length.to_bytes(2, "big"))
-    frame.extend(session.to_bytes(4, "big"))
-    frame.append(return_code & 0xFF)  # return_code (1 byte)
-    frame.append(0x00)  # unknown1
-    frame.append(0x00)  # ejecting = 0
-    frame.append((battery << 4) | (prints_left & 0xF))
-    frame.extend(payload)
-
-    # Compute checksum: sum of all bytes from offset 0 to end of payload
-    checksum = sum(frame) & 0xFFFF
-    frame.extend((0xFFFF - checksum).to_bytes(2, "big"))  # complement
-    frame.extend(FRAME_END)  # frame end
-
-    return bytes(frame)
+    """Build a complete SP-2 response frame (16-byte header; mock side)."""
+    return response_frame(cmd_type, session, payload, return_code=return_code,
+                          battery=battery, prints_left=prints_left)

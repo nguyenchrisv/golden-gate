@@ -22,7 +22,7 @@ from typing import Any
 
 from golden_gate.adapters.instax_sp2.client import SP2Client
 from golden_gate.adapters.instax_sp2.image import ImagePrepError, encode_instax_image
-from golden_gate.adapters.instax_sp2.mock import factory_pin
+from golden_gate.adapters.instax_sp2.defaults import factory_pin
 from golden_gate.core.adapter import ActionSpec, Adapter, AdapterError, InputSpec, Progress
 
 log = logging.getLogger(__name__)
@@ -76,7 +76,7 @@ class SP2Adapter(Adapter):
     def _pin(self) -> int:
         raw = str(self.config.secrets.get("pin") or factory_pin()).strip()
         if not raw.isdigit() or not 0 <= int(raw) <= 0xFFFF:
-            raise AdapterError("pin: set INSTAX_PIN in secrets.env (4 digits)")
+            raise AdapterError("pin: set INSTAX_PIN in secrets.env (digits, 0-65535)")
         return int(raw)
 
     def _make_client(self, *, short_lived: bool = False) -> SP2Client:

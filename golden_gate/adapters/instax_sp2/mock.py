@@ -13,10 +13,15 @@ import logging
 import time
 from dataclasses import dataclass, field
 
+from golden_gate.adapters.instax_sp2 import defaults
 from golden_gate.adapters.instax_sp2 import protocol as proto
 from golden_gate.core.adapter import AdapterError
 
 log = logging.getLogger(__name__)
+
+# Mock-only answer for a command sent out of sequence or on the wrong
+# connection. Not a real printer code (instax-api documents none for this).
+MOCK_E_SEQUENCE = 254
 
 
 @dataclass
@@ -27,10 +32,10 @@ class MockState:
     prints_left: int = 8
     firmware: int = 0x0D0A
     model_name: str = "SP-2"
-    max_height: int = 600
-    max_width: int = 800
-    max_colours: int = 3
-    max_message_size: int = 1_440_000
+    max_height: int = 800
+    max_width: int = 600
+    max_colours: int = 256
+    max_message_size: int = 60000
     version_return_code: int = proto.RTN_OK
     # Return code for SET_LOCK_STATE / VERSION / MODEL_NAME during phase 4
     # (0 = RTN_OK). Non-zero values let tests exercise the lenient phase-4
@@ -137,7 +142,7 @@ class MockPrinterServer:
                     cmd_type = frame[1]
                     session = int.from_bytes(frame[4:8], "big")
                     log.debug("Mock SP-2 rejected frame: %s", exc)
-                    resp = self._make_response(cmd_type, session, proto.RTN_E_GENERAL, b"")
+                    resp = self._make_response(cmd_type, session, MOCK_E_SEQUENCE, b"")
                 writer.write(resp)
                 await writer.drain()
         except (asyncio.IncompleteReadError, ConnectionResetError, OSError):
@@ -162,7 +167,7 @@ class MockPrinterServer:
         # Check PIN for print-path commands (before sequence validation)
         if cmd_type in (proto.CMD_PREP_IMAGE, proto.CMD_SEND_IMAGE, proto.CMD_TYPE83,
                         proto.CMD_PRE_PRINT, proto.CMD_LOCK_DEVICE, proto.CMD_RESET):
-            if pin != 1111:
+            if pin != defaults.factory_pin():
                 return self._make_response(cmd_type, session, proto.RTN_E_UNMATCH_PASS, b"")
 
         # Validate sequence
@@ -195,7 +200,7 @@ class MockPrinterServer:
             return self._handle_type195(session)
         else:
             log.warning("Unknown command type %d", cmd_type)
-            return self._make_response(cmd_type, session, proto.RTN_E_GENERAL, b"")
+            return self._make_response(cmd_type, session, MOCK_E_SEQUENCE, b"")
 
     def _validate_sequence(self, cmd_type: int, conn_id: int):
         """Enforce the instax-api reference command sequence.
@@ -295,13 +300,10 @@ class MockPrinterServer:
         return self._make_response(proto.CMD_MODEL_NAME, session, rc, payload)
 
     def _handle_specifications(self, session: int) -> bytes:
-        payload = (
-            proto._pack_u16(self.state.max_height) +
-            proto._pack_u16(self.state.max_width) +
-            proto._pack_u16(self.state.max_colours) +
-            proto._pack_u16(0) +  # unknown1
-            proto._pack_u16(self.state.max_message_size)
-        )
+        payload = proto.specifications_payload(
+            max_width=self.state.max_width, max_height=self.state.max_height,
+            max_colours=self.state.max_colours,
+            max_message_size=self.state.max_message_size)
         return self._make_response(proto.CMD_SPECIFICATIONS, session, proto.RTN_OK, payload)
 
     def _handle_print_count(self, session: int) -> bytes:
@@ -368,16 +370,16 @@ class MockPrinterServer:
         return self._make_response(proto.CMD_TYPE83, session, proto.RTN_OK, b"")
 
     def _handle_type195(self, session: int) -> bytes:
-        # Return RTN_E_PRINTING (163) while printing, then RTN_E_RCV_FRAME (255)
-        # when done. The count restarts with each print job (reset()).
+        # Answer RTN_ST_UPDATE (127) while printing, then RTN_OK (0) when done,
+        # as in instax-api's real type 195 captures. The count restarts with each print job (reset()).
         if self.state.type83_received:
             self.state.poll_count += 1
             if self.state.poll_count == 1:
-                rc = proto.RTN_E_PRINTING
+                rc = proto.RTN_ST_UPDATE
             else:
-                rc = proto.RTN_E_RCV_FRAME
+                rc = proto.RTN_OK
         else:
-            rc = proto.RTN_E_GENERAL
+            rc = proto.RTN_E_CONNECT  # polled before a print was started
         return self._make_response(proto.CMD_TYPE195, session, rc, b"")
 
     def _make_response(self, cmd_type: int, session: int, return_code: int, payload: bytes) -> bytes:
@@ -387,5 +389,5 @@ class MockPrinterServer:
 
 
 def factory_pin() -> int:
-    """Return the default PIN for the SP-2 (factory default is 1111)."""
-    return 1111
+    """The printer's factory PIN, from the package defaults.toml."""
+    return defaults.factory_pin()
