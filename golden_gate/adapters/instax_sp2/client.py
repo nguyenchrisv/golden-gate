@@ -73,12 +73,18 @@ class _Session:
         self._reader = None
         self._writer = None
 
-    async def command(self, cmd_type: int, payload: bytes = b"") -> dict:
-        """Send one command on this session's connection and parse the response."""
+    async def command(self, cmd_type: int, payload: bytes = b"",
+                      lenient: bool = False) -> dict:
+        """Send one command on this session's connection and parse the response.
+
+        With ``lenient=True`` a non-zero return code is returned instead of
+        raising (phase 4 probes: the reference lets the final TYPE195 result
+        decide success).
+        """
         if self._writer is None or self._reader is None:
             raise AdapterError("session is not open")
         return await self._client._exchange(
-            cmd_type, payload, self._reader, self._writer)
+            cmd_type, payload, self._reader, self._writer, lenient=lenient)
 
 
 class SP2Client:
@@ -135,8 +141,15 @@ class SP2Client:
 
     async def _exchange(self, cmd_type: int, payload: bytes,
                         reader: asyncio.StreamReader,
-                        writer: asyncio.StreamWriter) -> dict:
-        """Write one command frame on an open connection and read the response."""
+                        writer: asyncio.StreamWriter,
+                        lenient: bool = False) -> dict:
+        """Write one command frame on an open connection and read the response.
+
+        Non-zero return codes are tolerated for read-only info commands,
+        for CMD_TYPE195 (the poll loop handles its codes itself), and for
+        every command when ``lenient=True`` (phase 4: the final TYPE195
+        result decides success, as the reference does).
+        """
         frame = proto.command_frame(cmd_type, self._next_session(), self.pin, payload)
         try:
             writer.write(frame)
@@ -153,7 +166,8 @@ class SP2Client:
         resp = proto.parse_response(head + rest)
         if resp["type"] != cmd_type:
             raise AdapterError(f"printer answered type {resp['type']} to command {cmd_type:#04x}")
-        if resp["return_code"] != proto.RTN_OK and cmd_type not in _INFO_COMMANDS:
+        if (resp["return_code"] != proto.RTN_OK
+                and cmd_type not in _INFO_COMMANDS and not lenient):
             raise AdapterError(
                 f"printer rejected {cmd_type:#04x}: "
                 f"{proto.return_code_name(resp['return_code'])}")
@@ -264,9 +278,11 @@ class SP2Client:
         await progress(0.92, "post-print handshake")
         resp = None
         async with self.session() as s:
-            await s.command(proto.CMD_SET_LOCK_STATE)
-            await s.command(proto.CMD_PRINTER_VERSION)
-            await s.command(proto.CMD_MODEL_NAME)
+            # Phase-4 probes tolerate non-zero RCs (the reference lets the
+            # final TYPE195 result decide job success).
+            await s.command(proto.CMD_SET_LOCK_STATE, lenient=True)
+            await s.command(proto.CMD_PRINTER_VERSION, lenient=True)
+            await s.command(proto.CMD_MODEL_NAME, lenient=True)
             if self.phase_delay > 0:
                 await asyncio.sleep(self.phase_delay)
 

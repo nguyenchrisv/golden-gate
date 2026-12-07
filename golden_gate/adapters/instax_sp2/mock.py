@@ -32,6 +32,10 @@ class MockState:
     max_colours: int = 3
     max_message_size: int = 1_440_000
     version_return_code: int = proto.RTN_OK
+    # Return code for SET_LOCK_STATE / VERSION / MODEL_NAME during phase 4
+    # (0 = RTN_OK). Non-zero values let tests exercise the lenient phase-4
+    # probes: only the final TYPE195 result decides job success.
+    phase4_probe_return_code: int = proto.RTN_OK
     drop_connections: bool = False
 
     # Sequence enforcement
@@ -81,12 +85,14 @@ class MockPrinterServer:
     @classmethod
     async def factory(cls, *, battery: int = 6, prints_left: int = 8,
                       firmware: int = 0x0D0A, version_return_code: int = proto.RTN_OK,
+                      phase4_probe_return_code: int = proto.RTN_OK,
                       drop_connections: bool = False) -> tuple["MockPrinterServer", int]:
         state = MockState(
             battery=battery,
             prints_left=prints_left,
             firmware=firmware,
             version_return_code=version_return_code,
+            phase4_probe_return_code=phase4_probe_return_code,
             drop_connections=drop_connections,
         )
         server = cls(state)
@@ -276,13 +282,17 @@ class MockPrinterServer:
     def _handle_version(self, session: int) -> bytes:
         # Version payload: unknown1 (2 bytes) + firmware (2 bytes)
         payload = b"\x00\x00" + proto._pack_u16(self.state.firmware)
-        rc = self.state.version_return_code
+        if self.state.phase in ("post_print", "polling"):
+            rc = self.state.phase4_probe_return_code
+        else:
+            rc = self.state.version_return_code
         return self._make_response(proto.CMD_PRINTER_VERSION, session, rc, payload)
 
     def _handle_model_name(self, session: int) -> bytes:
         # Model name is null-terminated ASCII
         payload = self.state.model_name.encode("ascii") + b"\x00"
-        return self._make_response(proto.CMD_MODEL_NAME, session, proto.RTN_OK, payload)
+        rc = self.state.phase4_probe_return_code if self.state.phase in ("post_print", "polling") else proto.RTN_OK
+        return self._make_response(proto.CMD_MODEL_NAME, session, rc, payload)
 
     def _handle_specifications(self, session: int) -> bytes:
         payload = (
@@ -299,8 +309,10 @@ class MockPrinterServer:
         return self._make_response(proto.CMD_PRINT_COUNT, session, proto.RTN_OK, payload)
 
     def _handle_set_lock_state(self, session: int) -> bytes:
-        # No state change in mock, just acknowledge
-        return self._make_response(proto.CMD_SET_LOCK_STATE, session, proto.RTN_OK, b"")
+        # No state change in mock, just acknowledge.
+        # In phase 4 the probe RC honours phase4_probe_return_code.
+        rc = self.state.phase4_probe_return_code if self.state.phase in ("post_print", "polling") else proto.RTN_OK
+        return self._make_response(proto.CMD_SET_LOCK_STATE, session, rc, b"")
 
     def _handle_pre_print(self, session: int, payload: bytes) -> bytes:
         if len(payload) < 4:

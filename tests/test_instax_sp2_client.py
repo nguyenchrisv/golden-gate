@@ -126,6 +126,67 @@ class TestSP2Client:
             await server.close()
 
     @pytest.mark.asyncio
+    async def test_print_image_with_phase_delay(self, monkeypatch):
+        """print_delay > 0 inserts the configured pause after each phase.
+
+        Winston's C1 acceptance test: with phase_delay set, the client must
+        sleep phase_delay between phase commands (not only between polls),
+        and the job must still complete against the mock.
+        """
+        sleeps: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def recording_sleep(delay, *args, **kwargs):
+            sleeps.append(delay)
+            await real_sleep(0)
+
+        monkeypatch.setattr(asyncio, "sleep", recording_sleep)
+        phase_delay = 0.05
+        server, port = await MockPrinterServer.factory()
+        try:
+            client = SP2Client("127.0.0.1", port, pin=1111,
+                               phase_delay=phase_delay, poll_interval=0.01)
+            await client.connect()
+            await client.print_image(b"\x00" * proto.IMAGE_BYTES)
+            await client.close()
+        finally:
+            await server.close()
+        # the poll loop sleeps poll_interval (0.01) once (mock: first poll
+        # returns PRINTING, second RCV_FRAME); every other sleep is the
+        # phase delay between commands
+        phase_sleeps = [d for d in sleeps if d == phase_delay]
+        poll_sleeps = [d for d in sleeps if d == 0.01]
+        assert poll_sleeps  # the completion poll happened
+        # exact reference placement: 8 pre-prints + after-lock + after-reset
+        # + after-prep + after-segments + after-type83 + after-probes
+        assert len(phase_sleeps) == 14
+        assert all(d > 0 for d in phase_sleeps)
+
+    @pytest.mark.asyncio
+    async def test_print_image_tolerates_nonzero_phase4_probe_rc(self):
+        """Phase-4 lock-state/version/model probes may return non-zero RC.
+
+        The reference lets the final TYPE195 result decide job success, so
+        a non-zero return code on the phase-4 probes must not abort the
+        print. The mock's connect()-time version probe still requires RC=0
+        (PIN rejection is detected there), so the probes here only return
+        the non-zero code after the image has transferred.
+        """
+        server, port = await MockPrinterServer.factory(
+            phase4_probe_return_code=proto.RTN_E_UNMATCH_PASS)
+        try:
+            client = SP2Client("127.0.0.1", port, pin=1111,
+                               phase_delay=0.0, poll_interval=0.01)
+            await client.connect()
+            # print completes despite non-zero phase-4 probe RCs
+            await client.print_image(b"\x00" * proto.IMAGE_BYTES)
+            await client.close()
+            # and the T195 completion poll really ran
+            assert proto.CMD_TYPE195 in [c[0] for c in server.state.command_log]
+        finally:
+            await server.close()
+
+    @pytest.mark.asyncio
     async def test_wrong_pin_raises(self):
         """Wrong PIN on print-path commands raises AdapterError."""
         server, port = await MockPrinterServer.factory()
