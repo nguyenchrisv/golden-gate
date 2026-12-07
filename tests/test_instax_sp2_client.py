@@ -127,11 +127,11 @@ class TestSP2Client:
 
     @pytest.mark.asyncio
     async def test_print_image_with_phase_delay(self, monkeypatch):
-        """print_delay > 0 inserts the configured pause after each phase.
+        """phase_delay > 0 inserts the configured pause after each phase.
 
-        Winston's C1 acceptance test: with phase_delay set, the client must
-        sleep phase_delay between phase commands (not only between polls),
-        and the job must still complete against the mock.
+        With phase_delay set, the client must sleep phase_delay between
+        phase commands (not only between polls), and the job must still
+        complete against the mock.
         """
         sleeps: list[float] = []
         real_sleep = asyncio.sleep
@@ -161,6 +161,34 @@ class TestSP2Client:
         # + after-prep + after-segments + after-type83 + after-probes
         assert len(phase_sleeps) == 14
         assert all(d > 0 for d in phase_sleeps)
+
+    @pytest.mark.asyncio
+    async def test_print_image_with_print_delay_polls_printing_then_completes(self):
+        """Winston's C1 acceptance test (QA on 1dec959), Richard round 2.
+
+        A real printer stays busy for seconds after TYPE83. With the mock
+        modelling print_delay=0.3, every TYPE195 poll before the sheet is
+        done returns RTN_ST_UPDATE (127); the client must keep polling
+        (sleeping poll_interval between tries), then complete cleanly with
+        exactly one sheet consumed.
+        """
+        server, port = await MockPrinterServer.factory(print_delay=0.3)
+        try:
+            client = SP2Client("127.0.0.1", port, pin=1111,
+                               phase_delay=0.0, poll_interval=0.05)
+            await client.connect()
+            v1 = await client.get_version()
+            await client.print_image(b"\x00" * proto.IMAGE_BYTES)
+            await client.close()
+
+            # completed: exactly one sheet consumed
+            assert server.state.prints_left == v1["prints_left"] - 1
+            # the job really polled RTN_ST_UPDATE (127) at least once...
+            assert server.state.printing_polls >= 1
+            # ...and then got a completion poll (0) instead of failing
+            assert server.state.poll_count > server.state.printing_polls
+        finally:
+            await server.close()
 
     @pytest.mark.asyncio
     async def test_print_image_tolerates_nonzero_phase4_probe_rc(self):

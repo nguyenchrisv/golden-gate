@@ -41,6 +41,11 @@ class MockState:
     # (0 = RTN_OK). Non-zero values let tests exercise the lenient phase-4
     # probes: only the final TYPE195 result decides job success.
     phase4_probe_return_code: int = proto.RTN_OK
+    # Real-hardware behaviour: after TYPE83 the printer stays busy for
+    # print_delay seconds -- TYPE195 polls answer RTN_ST_UPDATE (127) until
+    # then, then RTN_OK (0). 0.0 keeps the count-based model
+    # (first poll 127, second poll 0).
+    print_delay: float = 0.0
     drop_connections: bool = False
 
     # Sequence enforcement
@@ -50,7 +55,11 @@ class MockState:
     image_received: bool = False
     segments_received: list[int] = field(default_factory=list)
     type83_received: bool = False
+    type83_time: float | None = None
     poll_count: int = 0
+    # Number of TYPE195 polls that answered RTN_ST_UPDATE (127) — the
+    # "printer busy" polls Winston's C1 acceptance test asserts on.
+    printing_polls: int = 0
 
     # Connections accepted so far; each gets an id in acceptance order.
     connection_count: int = 0
@@ -70,7 +79,9 @@ class MockState:
         self.image_received = False
         self.segments_received.clear()
         self.type83_received = False
+        self.type83_time = None
         self.poll_count = 0
+        self.printing_polls = 0
         self.pre_print_conn = None
         self.lock_conn = None
         self.reset_conn = None
@@ -91,6 +102,7 @@ class MockPrinterServer:
     async def factory(cls, *, battery: int = 6, prints_left: int = 8,
                       firmware: int = 0x0D0A, version_return_code: int = proto.RTN_OK,
                       phase4_probe_return_code: int = proto.RTN_OK,
+                      print_delay: float = 0.0,
                       drop_connections: bool = False) -> tuple["MockPrinterServer", int]:
         state = MockState(
             battery=battery,
@@ -98,6 +110,7 @@ class MockPrinterServer:
             firmware=firmware,
             version_return_code=version_return_code,
             phase4_probe_return_code=phase4_probe_return_code,
+            print_delay=print_delay,
             drop_connections=drop_connections,
         )
         server = cls(state)
@@ -367,6 +380,11 @@ class MockPrinterServer:
         # Decrement prints_left
         if self.state.prints_left > 0:
             self.state.prints_left -= 1
+        # TYPE83 is the "start printing" moment; with print_delay > 0 the
+        # printer stays busy that many seconds afterwards. The sequence
+        # validator allows one TYPE83 per job, so recording unconditionally
+        # is safe.
+        self.state.type83_time = time.monotonic()
         return self._make_response(proto.CMD_TYPE83, session, proto.RTN_OK, b"")
 
     def _handle_type195(self, session: int) -> bytes:
@@ -374,10 +392,20 @@ class MockPrinterServer:
         # as in instax-api's real type 195 captures. The count restarts with each print job (reset()).
         if self.state.type83_received:
             self.state.poll_count += 1
-            if self.state.poll_count == 1:
+            if self.state.print_delay > 0.0 and self.state.type83_time is not None:
+                # Time-based model, like real hardware: 127 (RTN_ST_UPDATE)
+                # until the sheet is done, 0 (RTN_OK) afterwards.
+                elapsed = time.monotonic() - self.state.type83_time
+                if elapsed < self.state.print_delay:
+                    rc = proto.RTN_ST_UPDATE
+                else:
+                    rc = proto.RTN_OK
+            elif self.state.poll_count == 1:
                 rc = proto.RTN_ST_UPDATE
             else:
                 rc = proto.RTN_OK
+            if rc == proto.RTN_ST_UPDATE:
+                self.state.printing_polls += 1
         else:
             rc = proto.RTN_E_CONNECT  # polled before a print was started
         return self._make_response(proto.CMD_TYPE195, session, rc, b"")
