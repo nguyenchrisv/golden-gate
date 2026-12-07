@@ -104,6 +104,13 @@ def test_pre_print_payload_validated():
     assert proto.expected_pre_print_resp(8) == 0
 
 
+def test_lock_device_payload_layout():
+    # Reference PrinterLockCommand.encodeComPayload: state byte, zero byte,
+    # two-byte zero. State 1 locks (phase 2), state 0 unlocks.
+    assert proto.lock_device_payload(1) == b"\x01\x00\x00\x00"
+    assert proto.lock_device_payload(0) == b"\x00\x00\x00\x00"
+
+
 def test_model_name_parsed_defensively():
     assert proto.parse_model_name_payload(b"SP-2") == "SP-2"
     # non-ASCII garbage from the printer must not crash the client

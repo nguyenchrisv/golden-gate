@@ -77,6 +77,55 @@ class TestSP2Client:
             await server.close()
 
     @pytest.mark.asyncio
+    async def test_print_image_uses_one_connection_per_phase(self):
+        """print_image runs the reference flow with connection-scoped phases.
+
+        The mock tracks connection ids; this test catches a regression that
+        opens a new connection per command (a per-command _transact flow
+        makes every set in `conns` a singleton per command, failing the
+        shared-connection assertions below).
+        """
+        server, port = await MockPrinterServer.factory()
+        try:
+            client = SP2Client("127.0.0.1", port, pin=1111,
+                               phase_delay=0.0, poll_interval=0.01)
+            await client.connect()
+            await client.print_image(b"\x00" * proto.IMAGE_BYTES)
+            await client.close()
+
+            conns = {}
+            for cmd_type, _session, conn, _ts in server.state.command_log:
+                conns.setdefault(cmd_type, set()).add(conn)
+            # connect()'s version probe ran on its own connection
+            assert conns[proto.CMD_PRINTER_VERSION] != conns[proto.CMD_PRE_PRINT]
+            # all 8 pre-prints shared one connection
+            assert len(conns[proto.CMD_PRE_PRINT]) == 1
+            # lock and reset each ran on their own new connection
+            assert len(conns[proto.CMD_LOCK_DEVICE]) == 1
+            assert len(conns[proto.CMD_RESET]) == 1
+            assert conns[proto.CMD_LOCK_DEVICE] != conns[proto.CMD_RESET]
+            # the whole image transfer (prep + all segments + type83) shared ONE connection
+            transfer = conns[proto.CMD_PREP_IMAGE]
+            assert len(transfer) == 1
+            assert transfer == conns[proto.CMD_SEND_IMAGE] == conns[proto.CMD_TYPE83]
+            assert transfer != conns[proto.CMD_RESET] and transfer != conns[proto.CMD_LOCK_DEVICE]
+            # phase 4 (set-lock-state, version, model name, polls) shared ONE connection
+            phase4 = conns[proto.CMD_SET_LOCK_STATE]
+            assert len(phase4) == 1
+            assert phase4 == conns[proto.CMD_TYPE195]
+            assert phase4 == conns[proto.CMD_MODEL_NAME]
+            assert phase4 != transfer
+            # full reference command sequence: 8 pre-prints, 24 segments,
+            # lock before reset, set-lock-state (not LOCK_DEVICE) in phase 4
+            types = [c[0] for c in server.state.command_log]
+            assert types.count(proto.CMD_PRE_PRINT) == 8
+            assert types.count(proto.CMD_SEND_IMAGE) == 24
+            assert types.count(proto.CMD_SET_LOCK_STATE) == 1
+            assert types.index(proto.CMD_LOCK_DEVICE) < types.index(proto.CMD_RESET)
+        finally:
+            await server.close()
+
+    @pytest.mark.asyncio
     async def test_wrong_pin_raises(self):
         """Wrong PIN on print-path commands raises AdapterError."""
         server, port = await MockPrinterServer.factory()

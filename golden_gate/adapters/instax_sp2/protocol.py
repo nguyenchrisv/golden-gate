@@ -268,8 +268,12 @@ def type83_payload() -> bytes:
 
 
 def lock_device_payload(state: int) -> bytes:
-    """Lock device state: 1 = lock, 0 = unlock."""
-    return _pack_u16(state) + b"\x00\x00"
+    """Lock device state: 1 = lock, 0 = unlock.
+
+    Wire format follows the reference PrinterLockCommand.encodeComPayload:
+    one state byte, one zero byte, then a two-byte zero (4 bytes total).
+    """
+    return bytes([state & 0xFF]) + b"\x00\x00\x00"
 
 
 def reset_payload() -> bytes:

@@ -2,7 +2,9 @@
 
 The factory returns a running asyncio server on a random port that speaks
 the exact SP-2 packet dialect. The mock enforces the instax-api reference
-command sequence and records command history for test assertions.
+command sequence -- including which commands must share a connection --
+and records command history (type, session, connection id, time) for test
+assertions.
 """
 from __future__ import annotations
 
@@ -10,7 +12,6 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any
 
 from golden_gate.adapters.instax_sp2 import protocol as proto
 from golden_gate.core.adapter import AdapterError
@@ -40,7 +41,18 @@ class MockState:
     image_received: bool = False
     segments_received: list[int] = field(default_factory=list)
     type83_received: bool = False
-    command_log: list[tuple[int, int, float]] = field(default_factory=list)  # (cmd, session, time)
+    poll_count: int = 0
+
+    # Connections accepted so far; each gets an id in acceptance order.
+    connection_count: int = 0
+    # Which connection each print phase ran on (None = not started yet).
+    pre_print_conn: int | None = None
+    lock_conn: int | None = None
+    reset_conn: int | None = None
+    image_conn: int | None = None
+
+    # (cmd_type, session, connection id, time)
+    command_log: list[tuple[int, int, int, float]] = field(default_factory=list)
 
     def reset(self):
         self.phase = "idle"
@@ -49,6 +61,11 @@ class MockState:
         self.image_received = False
         self.segments_received.clear()
         self.type83_received = False
+        self.poll_count = 0
+        self.pre_print_conn = None
+        self.lock_conn = None
+        self.reset_conn = None
+        self.image_conn = None
         self.command_log.clear()
 
 
@@ -90,27 +107,33 @@ class MockPrinterServer:
             log.debug("Mock SP-2 server closed")
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        # One connection may carry many commands (the reference groups a
+        # phase's commands on one connection), so read frames until EOF.
+        conn_id = self.state.connection_count
+        self.state.connection_count += 1
         try:
-            # Read one complete frame
-            header = await reader.readexactly(4)
-            length = int.from_bytes(header[2:4], "big")
-            if not proto.MIN_FRAME <= length <= proto.MAX_FRAME:
-                log.warning("Invalid frame length %d from client", length)
-                writer.close()
-                await writer.wait_closed()
-                return
-            rest = await reader.readexactly(length - 4)
-            frame = header + rest
+            while True:
+                try:
+                    header = await reader.readexactly(4)
+                except asyncio.IncompleteReadError:
+                    break
+                length = int.from_bytes(header[2:4], "big")
+                if not proto.MIN_FRAME <= length <= proto.MAX_FRAME:
+                    log.warning("Invalid frame length %d from client", length)
+                    break
+                rest = await reader.readexactly(length - 4)
+                frame = header + rest
 
-            try:
-                resp = self._process_frame(frame)
-            except AdapterError as exc:
-                # Send error response for the command
-                cmd_type = frame[1]
-                session = int.from_bytes(frame[4:8], "big")
-                resp = self._make_response(cmd_type, session, proto.RTN_E_GENERAL, b"")
-            writer.write(resp)
-            await writer.drain()
+                try:
+                    resp = self._process_frame(frame, conn_id)
+                except AdapterError as exc:
+                    # Send error response for the command
+                    cmd_type = frame[1]
+                    session = int.from_bytes(frame[4:8], "big")
+                    log.debug("Mock SP-2 rejected frame: %s", exc)
+                    resp = self._make_response(cmd_type, session, proto.RTN_E_GENERAL, b"")
+                writer.write(resp)
+                await writer.drain()
         except (asyncio.IncompleteReadError, ConnectionResetError, OSError):
             pass
         finally:
@@ -120,15 +143,15 @@ class MockPrinterServer:
             except (OSError, asyncio.TimeoutError):
                 pass
 
-    def _process_frame(self, frame: bytes) -> bytes:
+    def _process_frame(self, frame: bytes, conn_id: int) -> bytes:
         """Process a command frame and return the response frame."""
         cmd_type = frame[1]
         session = int.from_bytes(frame[4:8], "big")
         pin = int.from_bytes(frame[8:10], "big")
         payload = frame[12:-4]
 
-        # Record command
-        self.state.command_log.append((cmd_type, session, time.time()))
+        # Record command: (cmd, session, connection id, time)
+        self.state.command_log.append((cmd_type, session, conn_id, time.time()))
 
         # Check PIN for print-path commands (before sequence validation)
         if cmd_type in (proto.CMD_PREP_IMAGE, proto.CMD_SEND_IMAGE, proto.CMD_TYPE83,
@@ -137,7 +160,7 @@ class MockPrinterServer:
                 return self._make_response(cmd_type, session, proto.RTN_E_UNMATCH_PASS, b"")
 
         # Validate sequence
-        self._validate_sequence(cmd_type)
+        self._validate_sequence(cmd_type, conn_id)
 
         # Handle command
         if cmd_type == proto.CMD_PRINTER_VERSION:
@@ -168,8 +191,13 @@ class MockPrinterServer:
             log.warning("Unknown command type %d", cmd_type)
             return self._make_response(cmd_type, session, proto.RTN_E_GENERAL, b"")
 
-    def _validate_sequence(self, cmd_type: int):
-        """Enforce the instax-api reference command sequence."""
+    def _validate_sequence(self, cmd_type: int, conn_id: int):
+        """Enforce the instax-api reference command sequence.
+
+        The reference keeps each phase's commands on one connection and
+        reopens between phases, so the mock tracks which connection each
+        phase ran on and rejects cross-connection mixes.
+        """
         if cmd_type == proto.CMD_PRE_PRINT:
             if self.state.phase not in ("idle", "pre_print"):
                 # Allow new print job to start after previous completed
@@ -177,28 +205,31 @@ class MockPrinterServer:
                     self.state.reset()
                 else:
                     raise AdapterError(f"PRE_PRINT not allowed in phase {self.state.phase}")
+            if self.state.phase == "pre_print":
+                if conn_id != self.state.pre_print_conn:
+                    raise AdapterError("PRE_PRINT commands must share one connection")
+            else:
+                self.state.pre_print_conn = conn_id
             self.state.phase = "pre_print"
-            # Expect numbers 1..8 in order
-            # The command payload has the pre-print number at offset 0-1
-            # We'll validate the count in _handle_pre_print
+            # Numbers 1..8 in order are validated in _handle_pre_print
 
         elif cmd_type == proto.CMD_LOCK_DEVICE:
-            if self.state.phase == "pre_print":
-                # Allow lock after pre-print (state=1)
-                # But reject if we're not at the right pre-print count
-                if self.state.pre_print_count != proto.PRE_PRINT_COUNT:
-                    raise AdapterError(f"LOCK_DEVICE requires {proto.PRE_PRINT_COUNT} PRE_PRINT commands first")
-                self.state.phase = "lock_reset"
-            elif self.state.phase in ("image", "post_print"):
-                # Allow unlock after TYPE83 (state=0)
-                pass
-            else:
+            if self.state.phase != "pre_print":
                 raise AdapterError(f"LOCK_DEVICE not allowed in phase {self.state.phase}")
+            if self.state.pre_print_count != proto.PRE_PRINT_COUNT:
+                raise AdapterError(
+                    f"LOCK_DEVICE requires {proto.PRE_PRINT_COUNT} PRE_PRINT commands first")
+            if conn_id == self.state.pre_print_conn:
+                raise AdapterError("LOCK_DEVICE must run on a new connection after pre-print")
+            self.state.lock_conn = conn_id
+            self.state.phase = "lock_reset"
 
         elif cmd_type == proto.CMD_RESET:
             if self.state.phase != "lock_reset":
                 raise AdapterError(f"RESET not allowed in phase {self.state.phase}")
-            # Reset transitions to image phase
+            if conn_id == self.state.lock_conn:
+                raise AdapterError("RESET must run on a new connection after lock")
+            self.state.reset_conn = conn_id
             self.state.phase = "image"
 
         elif cmd_type == proto.CMD_PREP_IMAGE:
@@ -206,16 +237,23 @@ class MockPrinterServer:
                 raise AdapterError(f"PREP_IMAGE not allowed in phase {self.state.phase}")
             if self.state.image_received:
                 raise AdapterError("PREP_IMAGE already received")
+            if conn_id == self.state.reset_conn:
+                raise AdapterError("PREP_IMAGE must run on a new connection after reset")
+            self.state.image_conn = conn_id
             self.state.image_received = True
 
         elif cmd_type == proto.CMD_SEND_IMAGE:
             if self.state.phase != "image" or not self.state.image_received:
                 raise AdapterError("SEND_IMAGE not allowed in current phase")
+            if conn_id != self.state.image_conn:
+                raise AdapterError("image transfer commands must share one connection")
             # Segment number validation in handler
 
         elif cmd_type == proto.CMD_TYPE83:
             if self.state.phase != "image":
                 raise AdapterError(f"TYPE83 not allowed in phase {self.state.phase}")
+            if not self.state.image_received or conn_id != self.state.image_conn:
+                raise AdapterError("TYPE83 must share the image transfer connection")
             expected_segments = (proto.IMAGE_BYTES + 60000 - 1) // 60000
             if len(self.state.segments_received) != expected_segments:
                 raise AdapterError(f"TYPE83 requires {expected_segments} segments first")
@@ -273,18 +311,17 @@ class MockPrinterServer:
 
         # Validate sequence
         if number != self.state.pre_print_count + 1:
-            raise AdapterError(f"PRE_PRINT out of order: expected {self.state.pre_print_count + 1}, got {number}")
+            raise AdapterError(
+                f"PRE_PRINT out of order: expected {self.state.pre_print_count + 1}, got {number}")
         self.state.pre_print_count = number
-        if number == proto.PRE_PRINT_COUNT:
-            # Stay in pre_print phase; LOCK_DEVICE will transition
-            pass
 
         return self._make_response(proto.CMD_PRE_PRINT, session, proto.RTN_OK, resp_payload)
 
     def _handle_lock_device(self, session: int, payload: bytes) -> bytes:
-        if len(payload) < 2:
+        if not payload:
             raise AdapterError("LOCK_DEVICE payload too short")
-        state = int.from_bytes(payload[0:2], "big")
+        # Reference PrinterLockCommand: one state byte + three zero bytes
+        state = payload[0]
         self.state.lock_state = state
         return self._make_response(proto.CMD_LOCK_DEVICE, session, proto.RTN_OK, b"")
 
@@ -319,15 +356,11 @@ class MockPrinterServer:
         return self._make_response(proto.CMD_TYPE83, session, proto.RTN_OK, b"")
 
     def _handle_type195(self, session: int) -> bytes:
-        # Return RTN_E_PRINTING (163) while printing, then RTN_E_RCV_FRAME (255) when done
-        # For the mock, we return 255 immediately after TYPE83 to signal completion
+        # Return RTN_E_PRINTING (163) while printing, then RTN_E_RCV_FRAME (255)
+        # when done. The count restarts with each print job (reset()).
         if self.state.type83_received:
-            # First poll after TYPE83 returns RTN_E_PRINTING, subsequent polls return RTN_E_RCV_FRAME
-            # Track polls in a simple way
-            if not hasattr(self.state, "_poll_count"):
-                self.state._poll_count = 0
-            self.state._poll_count += 1
-            if self.state._poll_count == 1:
+            self.state.poll_count += 1
+            if self.state.poll_count == 1:
                 rc = proto.RTN_E_PRINTING
             else:
                 rc = proto.RTN_E_RCV_FRAME
