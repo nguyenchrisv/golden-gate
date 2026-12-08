@@ -55,6 +55,14 @@ def profile_name(device_id: str) -> str:
     return PROFILE_PREFIX + device_id
 
 
+def _utf8(text: str) -> bytes:
+    """JSON can carry lone surrogates (\\ud800) that no argv can: reject them here."""
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise RequestError("text must be valid UTF-8") from None
+
+
 def validate(req: object) -> dict:
     """Return a normalized request or raise RequestError."""
     if not isinstance(req, dict):
@@ -69,9 +77,9 @@ def validate(req: object) -> dict:
     if op == "down":
         return out
     ssid = req.get("ssid")
-    if not isinstance(ssid, str) or not 1 <= len(ssid.encode()) <= 32 \
+    if not isinstance(ssid, str) or not 1 <= len(_utf8(ssid)) <= 32 \
             or any(ord(c) < 32 or ord(c) == 127 for c in ssid):
-        raise RequestError("ssid must be 1-32 bytes without control characters")
+        raise RequestError("ssid must be 1-32 bytes of UTF-8 without control characters")
     password = req.get("password")
     if password is not None:
         ok_passphrase = isinstance(password, str) and 8 <= len(password) <= 63 \
@@ -152,7 +160,10 @@ def handle(raw: bytes, runner: Runner = run_nmcli) -> dict:
         return {"code": 2, "out": "request is not JSON"}
     except RequestError as exc:
         return {"code": 2, "out": str(exc)}
-    code, out = execute(plan(req), runner)
+    try:
+        code, out = execute(plan(req), runner)
+    except Exception as exc:   # never die without a reply (Dinesh, #16)
+        return {"code": 1, "out": f"helper error: {type(exc).__name__}"}
     return {"code": code, "out": tail(out)}
 
 

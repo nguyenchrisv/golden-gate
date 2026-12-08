@@ -123,3 +123,17 @@ def test_timeouts_are_bounded():
 def test_plan_refuses_unvalidated_requests(req):
     with pytest.raises(h.RequestError):
         h.plan(req)
+
+
+def test_lone_surrogate_gets_a_reply_not_a_crash():
+    """Dinesh's #16 probe: "\\ud800" is valid JSON but not encodable UTF-8."""
+    raw = b'{"op": "up", "device": "instax", "ssid": "x\\ud800", "timeout": 45}'
+    assert h.handle(raw, Recorder()) == {"code": 2, "out": "text must be valid UTF-8"}
+
+
+def test_unexpected_runner_failure_still_replies():
+    def boom(argv, timeout):
+        raise OSError("nmcli missing")
+
+    reply = h.handle(json.dumps(UP).encode(), boom)
+    assert reply == {"code": 1, "out": "helper error: OSError"}
