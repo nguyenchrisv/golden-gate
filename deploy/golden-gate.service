@@ -1,0 +1,31 @@
+[Unit]
+Description=golden-gate device bridge (Wi-Fi AP / Bluetooth devices on the LAN)
+Documentation=https://github.com/nguyenchrisv/golden-gate
+After=network-online.target NetworkManager.service bluetooth.service
+Wants=network-online.target
+
+[Service]
+User=golden-gate
+Group=golden-gate
+Environment=GOLDEN_GATE_DEVICES=/etc/golden-gate/devices.toml
+Environment=GOLDEN_GATE_SECRETS=/etc/golden-gate/secrets.env
+ExecStart=/opt/golden-gate/venv/bin/python -m golden_gate
+# on-failure also covers boot, if eth0 has no address yet when the service binds
+Restart=on-failure
+RestartSec=5
+
+# Hardening: the service only writes uploads; it reaches NetworkManager and
+# BlueZ over D-Bus, which these settings leave available.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/golden-gate
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
