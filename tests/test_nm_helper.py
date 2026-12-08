@@ -51,6 +51,10 @@ def test_every_step_targets_only_our_profile():
 
 @pytest.mark.parametrize("bad", [
     {"op": "modify", "device": "instax"},
+    {"op": "delete", "device": "instax", "ssid": "x"},             # valid but for the op
+    {"op": "UP", "device": "instax", "ssid": "x"},
+    {"op": "down", "device": "netplan.eth0"},
+    {"op": "down", "device": "x" * 41},
     {"op": "up", "device": "../eth0", "ssid": "x"},
     {"op": "down", "device": "Instax"},
     {"op": "down", "device": "netplan-eth0 ; true"},
@@ -112,3 +116,10 @@ def test_timeouts_are_bounded():
     steps = h.plan(h.validate(dict(UP, timeout=120)))
     assert max(s.timeout for s in steps) == 130
     assert all(s.timeout == h.COMMAND_TIMEOUT for s in h.plan(h.validate({"op": "down", "device": "x"})))
+
+
+@pytest.mark.parametrize("req", [{"op": "delete", "device": "instax"},
+                                 {"op": "down", "device": "../eth0"}])
+def test_plan_refuses_unvalidated_requests(req):
+    with pytest.raises(h.RequestError):
+        h.plan(req)

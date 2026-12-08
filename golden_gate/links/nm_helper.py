@@ -88,6 +88,8 @@ def validate(req: object) -> dict:
 
 def plan(req: dict) -> list[Step]:
     """The nmcli steps for a validated request. Pure: no side effects."""
+    if req.get("op") not in ("up", "down") or not _DEVICE_ID.fullmatch(str(req.get("device", ""))):
+        raise RequestError("plan() needs a request that passed validate()")
     name = profile_name(req["device"])
     if req["op"] == "down":
         return [Step(("nmcli", "connection", "down", "id", name), COMMAND_TIMEOUT)]
