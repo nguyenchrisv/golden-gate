@@ -20,7 +20,9 @@ echo "== service user"
 if ! id "$APP_USER" >/dev/null 2>&1; then
   useradd --system --home-dir "$STATE" --shell /usr/sbin/nologin "$APP_USER"
 fi
-usermod -aG bluetooth,netdev "$APP_USER"
+usermod -aG bluetooth "$APP_USER"
+# no NetworkManager rights: Wi-Fi goes through the root helper socket
+if id -nG "$APP_USER" | tr " " "\n" | grep -qx netdev; then gpasswd -d "$APP_USER" netdev >/dev/null; fi
 
 echo "== directories"
 install -d -o root -g "$APP_USER" -m 0750 "$CONF"
@@ -37,22 +39,28 @@ install -d -m 0755 "$PREFIX"
 rm -rf "$PREFIX/app.new"
 cp -a "$SRC" "$PREFIX/app.new"
 rm -rf "$PREFIX/app.new/.git"
+chown -R root:root "$PREFIX/app.new"   # root runs the Wi-Fi helper from this install
 [[ -d $PREFIX/venv ]] || python3 -m venv "$PREFIX/venv"
 "$PREFIX/venv/bin/pip" install --quiet --upgrade "$PREFIX/app.new"
 rm -rf "$PREFIX/app" && mv "$PREFIX/app.new" "$PREFIX/app"
 
-echo "== NetworkManager permission (wlan0 device profiles only)"
-install -o root -g root -m 0644 "$SRC/deploy/50-golden-gate-nm.rules" /etc/polkit-1/rules.d/50-golden-gate-nm.rules
+echo "== Wi-Fi helper (root, wlan0 golden-gate-* profiles only)"
+rm -f /etc/polkit-1/rules.d/50-golden-gate-nm.rules   # replaced by the helper (no NM rights for the service)
+install -o root -g root -m 0644 "$SRC/deploy/golden-gate-wifi.socket" /etc/systemd/system/golden-gate-wifi.socket
+install -o root -g root -m 0644 "$SRC/deploy/golden-gate-wifi@.service" /etc/systemd/system/golden-gate-wifi@.service
 
 echo "== systemd"
 install -o root -g root -m 0644 "$SRC/deploy/golden-gate.service" /etc/systemd/system/golden-gate.service
 systemctl daemon-reload
 systemctl enable --now bluetooth.service >/dev/null
+systemctl enable --now golden-gate-wifi.socket >/dev/null
 systemctl enable golden-gate.service >/dev/null
 systemctl restart golden-gate.service
 
 echo "== check"
 sleep 3
-systemctl is-active golden-gate.service
+systemctl is-active golden-gate.service golden-gate-wifi.socket
+echo "NetworkManager rights of $APP_USER (all must be no):"
+sudo -u "$APP_USER" nmcli -t general permissions | grep -E "settings.modify.system|network-control" || true
 ip route | grep '^default' || true
 echo "Done. Default route must be on eth0 only (see above)."

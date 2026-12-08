@@ -1,98 +1,90 @@
-"""Join and leave a device's Wi-Fi AP on wlan0 with NetworkManager (nmcli).
+"""Join and leave a device's Wi-Fi AP on wlan0.
 
 Safety (docs/ARCHITECTURE.md): the device network must never become a route to
-anywhere. Every profile is created with ``ipv4.never-default yes``, IPv6
-disabled, DNS ignored and autoconnect off, and is bound to wlan0. A Wi-Fi
-password, if the device has one, is passed to nmcli through a private temporary
-file, never on the command line (argv is visible to every user via ps).
+anywhere. The service has no NetworkManager rights itself. It asks the root
+helper (golden_gate.links.nm_helper, on golden-gate-wifi.socket) to bring
+the profile ``golden-gate-<device id>`` up or down; the helper builds the
+nmcli commands itself, always on wlan0 with ``ipv4.never-default yes``,
+IPv6 disabled, DNS ignored and autoconnect off. A Wi-Fi password travels
+over that socket and reaches nmcli through a root-only file, never argv.
 
 Settings (devices.toml ``[device.settings]``): ``ssid`` (required),
-``interface`` (default wlan0). Secret: ``wifi_password`` (optional; the Instax
-SP-2 AP is open, its PIN is a protocol-level secret the adapter uses).
+``interface`` (only ``wlan0`` is accepted). Secret: ``wifi_password``
+(optional; the Instax SP-2 AP is open, its PIN is a protocol-level secret the
+adapter uses).
 """
 from __future__ import annotations
 
 import asyncio
-import os
-import tempfile
-from typing import Awaitable, Callable, Sequence
+import json
+from typing import Awaitable, Callable
 
 from golden_gate.core.adapter import DeviceConfig
+from golden_gate.links import nm_helper
 from golden_gate.links.base import LinkError
 
-# run(argv) -> (returncode, combined output)
-Runner = Callable[[Sequence[str]], Awaitable[tuple[int, str]]]
+# request(dict) -> reply dict {"code": int, "out": str}
+Requester = Callable[[dict], Awaitable[dict]]
 
 
-async def run_command(argv: Sequence[str]) -> tuple[int, str]:
-    proc = await asyncio.create_subprocess_exec(
-        *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+async def socket_request(req: dict, path: str = nm_helper.SOCKET_PATH) -> dict:
+    """Send one request to the root helper and read its one-line reply."""
     try:
-        out, _ = await proc.communicate()
-    except asyncio.CancelledError:   # timed out or shutting down: don't leave nmcli behind
-        proc.kill()
-        await proc.wait()
-        raise
-    return proc.returncode or 0, out.decode(errors="replace")
+        reader, writer = await asyncio.open_unix_connection(path)
+    except OSError as exc:
+        return {"code": 3, "out": f"Wi-Fi helper unavailable ({exc.strerror or exc})"}
+    try:
+        writer.write(json.dumps(req).encode() + b"\n")
+        await writer.drain()
+        line = await reader.readline()
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass
+    try:
+        reply = json.loads(line)
+        return {"code": int(reply["code"]), "out": str(reply.get("out", ""))}
+    except (ValueError, KeyError, TypeError):
+        return {"code": 3, "out": "Wi-Fi helper sent no valid reply"}
 
 
 def profile_name(device: DeviceConfig) -> str:
-    return f"golden-gate-{device.id}"
+    return nm_helper.profile_name(device.id)
 
 
 class WifiApLink:
-    """Every nmcli call has a wall-clock limit: a hung NetworkManager must not hold
-    the wlan0 lock (and so every Wi-Fi device) forever (Monica, PR #9)."""
+    """Every helper call has a wall-clock limit: a hung NetworkManager must not hold
+    the wlan0 lock (and so every Wi-Fi device) forever (Monica, PR #9). The helper
+    enforces the same limits on its nmcli calls."""
 
-    def __init__(self, runner: Runner = run_command, timeout: float = 45, command_timeout: float = 15):
-        self.runner = runner
-        self.timeout = timeout                  # activation (`nmcli --wait`)
-        self.command_timeout = command_timeout  # every other nmcli call
+    def __init__(self, requester: Requester = socket_request, timeout: int = 45,
+                 command_timeout: float = nm_helper.COMMAND_TIMEOUT, slack: float = 15):
+        self.requester = requester
+        self.timeout = timeout                  # activation (`nmcli --wait`), sent to the helper
+        self.command_timeout = command_timeout  # each other nmcli call in the helper
+        self.slack = slack                      # helper start-up and reply overhead
 
-    async def run(self, argv: Sequence[str], limit: float | None = None) -> tuple[int, str]:
-        limit = self.command_timeout if limit is None else limit
+    async def request(self, req: dict, limit: float) -> dict:
         try:
-            return await asyncio.wait_for(self.runner(argv), limit)
+            return await asyncio.wait_for(self.requester(req), limit)
         except TimeoutError:
-            return 124, f"nmcli {' '.join(argv[1:3])} timed out after {limit:g} s"
+            return {"code": 124, "out": f"Wi-Fi {req['op']} timed out after {limit:g} s"}
 
     async def up(self, device: DeviceConfig) -> None:
         ssid = device.settings.get("ssid")
         if not ssid:
             raise LinkError(f"{device.name}: no ssid configured")
-        iface = str(device.settings.get("interface", "wlan0"))
-        name = profile_name(device)
-        await self.run(["nmcli", "connection", "delete", "id", name])   # stale profile, ignore result
-        add = ["nmcli", "connection", "add", "type", "wifi", "con-name", name, "ifname", iface,
-               "ssid", str(ssid), "connection.autoconnect", "no",
-               "ipv4.method", "auto", "ipv4.never-default", "yes", "ipv4.ignore-auto-dns", "yes",
-               "ipv6.method", "disabled"]
-        password = device.secrets.get("wifi_password")
-        if password:
-            add += ["wifi-sec.key-mgmt", "wpa-psk"]
-        code, out = await self.run(add)
-        if code != 0:
-            raise LinkError(f"{device.name}: could not create the Wi-Fi profile ({_tail(out)})")
-        await self._activate(device, name, password)
-
-    async def _activate(self, device: DeviceConfig, name: str, password: str | None) -> None:
-        argv = ["nmcli", "--wait", str(int(self.timeout)), "connection", "up", "id", name]
-        if not password:
-            code, out = await self.run(argv, self.timeout + 10)
-        else:
-            with tempfile.TemporaryDirectory(prefix="gg-") as tmp:
-                path = os.path.join(tmp, "passwd")
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "w") as f:
-                    f.write(f"802-11-wireless-security.psk:{password}\n")
-                code, out = await self.run(argv + ["passwd-file", path], self.timeout + 10)
-        if code != 0:
-            raise LinkError(f"{device.name}: could not join {device.settings.get('ssid')} ({_tail(out)})")
+        iface = str(device.settings.get("interface", nm_helper.INTERFACE))
+        if iface != nm_helper.INTERFACE:
+            raise LinkError(f"{device.name}: only {nm_helper.INTERFACE} is supported, not {iface}")
+        req = {"op": "up", "device": device.id, "ssid": str(ssid),
+               "password": device.secrets.get("wifi_password") or None, "timeout": self.timeout}
+        # delete + add + activate inside the helper: bound by all three of its limits
+        reply = await self.request(req, self.timeout + 2 * self.command_timeout + self.slack)
+        if reply["code"] != 0:
+            raise LinkError(f"{device.name}: could not join {ssid} ({reply['out'] or 'no output'})")
 
     async def down(self, device: DeviceConfig) -> None:
-        await self.run(["nmcli", "connection", "down", "id", profile_name(device)])
-
-
-def _tail(out: str) -> str:
-    lines = [l for l in out.strip().splitlines() if l.strip()]
-    return lines[-1][:200] if lines else "no output"
+        await self.request({"op": "down", "device": device.id}, self.command_timeout + self.slack)

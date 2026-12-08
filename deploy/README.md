@@ -16,10 +16,10 @@ sudo deploy/setup.sh
 ```
 `setup.sh` is idempotent:
 - installs `python3-venv`, `bluez` and `network-manager`
-- creates the `golden-gate` system user (groups `bluetooth` and `netdev`)
+- creates the `golden-gate` system user (group `bluetooth`; no NetworkManager rights)
 - installs the app into `/opt/golden-gate/venv`
 - creates `/etc/golden-gate/{devices.toml,secrets.env}` from the examples **only if they don't exist yet**
-- installs the polkit rule that lets the service manage NetworkManager connections
+- installs `golden-gate-wifi.socket`: a root helper that brings `golden-gate-<device>` profiles up or down on `wlan0`, and nothing else (it replaces the earlier polkit rule, which it removes)
 - installs and restarts `golden-gate.service`
 
 It finishes by printing the default route, which must be on `eth0`.
@@ -34,13 +34,13 @@ The API listens on `10.0.0.24:8080` (eth0) only, so it's never reachable from a 
 - `sudo systemctl restart golden-gate`
 
 ## How the wlan0 link works
-There's no separate wlan0 service. For each job the core creates a NetworkManager profile, `golden-gate-<device id>`, bound to `wlan0` with:
+For each job the core asks the Wi-Fi helper (`golden-gate-wifi.socket`, root, connectable only by the `golden-gate` group) to create a NetworkManager profile, `golden-gate-<device id>`, bound to `wlan0` with:
 - `ipv4.never-default yes`
 - IPv6 disabled
 - DNS ignored
 - autoconnect off
 
-It joins the AP, runs the job queue, then leaves. So the device network is never a route, never resolves names, and is only up while a job runs. Bluetooth is the stock `bluetooth.service` (BlueZ on `hci0`).
+The helper builds every nmcli command itself and accepts only "up" or "down" for a device id, so the service can never touch `eth0` or any other profile. NetworkManager's polkit rights can't be limited to one interface, which is why the service has none. It joins the AP, runs the job queue, then leaves. So the device network is never a route, never resolves names, and is only up while a job runs. Bluetooth is the stock `bluetooth.service` (BlueZ on `hci0`).
 
 An older manual profile, `instax-sp2`, may exist from bring-up testing. It also has autoconnect off and `never-default`, and the service doesn't use it.
 
@@ -50,6 +50,8 @@ systemctl status golden-gate
 curl -s http://golden-gate:8080/api/devices
 ip route                 # one default route, via eth0
 nmcli -t con show --active
+systemctl status golden-gate-wifi.socket
+sudo -u golden-gate nmcli -t general permissions | grep settings.modify.system   # must be no
 ```
 
 ## Human gates

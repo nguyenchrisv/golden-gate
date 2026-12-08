@@ -1,0 +1,16 @@
+[Unit]
+Description=golden-gate Wi-Fi helper socket (join/leave a device AP on wlan0)
+Documentation=https://github.com/nguyenchrisv/golden-gate/blob/main/deploy/README.md
+
+[Socket]
+ListenStream=/run/golden-gate-wifi/wifi.sock
+# only the service user's group may connect; the helper itself runs as root
+SocketUser=root
+SocketGroup=golden-gate
+SocketMode=0660
+DirectoryMode=0755
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target
