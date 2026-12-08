@@ -1,0 +1,27 @@
+[Unit]
+Description=golden-gate Wi-Fi helper (one request)
+Documentation=https://github.com/nguyenchrisv/golden-gate/blob/main/deploy/README.md
+After=NetworkManager.service
+
+[Service]
+# Root, so the service user needs no NetworkManager rights. The helper accepts
+# only "up"/"down" of the golden-gate-<device> profile on wlan0 and builds the
+# nmcli commands itself (golden_gate/links/nm_helper.py).
+ExecStart=/opt/golden-gate/venv/bin/python -m golden_gate.links.nm_helper
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=180
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes

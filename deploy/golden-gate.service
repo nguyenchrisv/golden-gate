@@ -1,8 +1,8 @@
 [Unit]
 Description=golden-gate device bridge (Wi-Fi AP / Bluetooth devices on the LAN)
 Documentation=https://github.com/nguyenchrisv/golden-gate
-After=network-online.target NetworkManager.service bluetooth.service
-Wants=network-online.target
+After=network-online.target NetworkManager.service bluetooth.service golden-gate-wifi.socket
+Wants=network-online.target golden-gate-wifi.socket
 
 [Service]
 User=golden-gate
@@ -14,8 +14,8 @@ ExecStart=/opt/golden-gate/venv/bin/python -m golden_gate
 Restart=on-failure
 RestartSec=5
 
-# Hardening: the service only writes uploads; it reaches NetworkManager and
-# BlueZ over D-Bus, which these settings leave available.
+# Hardening: the service only writes uploads. It reaches BlueZ over D-Bus and
+# the root Wi-Fi helper over /run/golden-gate-wifi/wifi.sock (no NM rights itself).
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
